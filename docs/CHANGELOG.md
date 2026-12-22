@@ -3,6 +3,22 @@
 What each release changed that a host can see. What a version number promises is in
 [STABILITY.md](STABILITY.md); this file is the history that contract was applied to.
 
+## 2.1.1 — 2026-12-22
+
+No API change.
+
+- `runContext.channel` comes from the receipt's name, not from whether the file exists. A
+  TestFlight install of an app extension with no receipt file reported `dev`, and one that names
+  `sandboxReceipt` now reports `beta`. An install naming `receipt` with no file reports `store`
+  rather than `dev`, so it leaves the test partition.
+- An app extension reads both its containing app's receipt and its own, and `sandboxReceipt` on
+  either is `beta`.
+- A Release build installed straight to a device that names `sandboxReceipt` with no file now
+  reports `beta` rather than `dev`. Both are in the test partition.
+- A name is compared exactly against `sandboxReceipt` and `receipt`. Any other name reports `dev`.
+- `EnvironmentSnapshot.current()` keeps its `fileManager:` parameter and no longer reads it.
+- Debug, simulator, and macOS runs report `dev`, as before.
+
 ## 2.1.0 — 2026-10-05
 
 No API or payload change from 0.5.0: nothing in the API list moved, and every signal carries the

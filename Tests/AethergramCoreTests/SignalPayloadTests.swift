@@ -12,17 +12,17 @@ struct SignalPayloadTests {
     /// form is exactly the shape that gets silently transposed on edit.
     struct NonShippingBuild {
         static let all: [NonShippingBuild] = [
-            NonShippingBuild(isDebug: true, isSimulator: true, isMacOS: false, receiptPath: "/x/receipt"),
-            NonShippingBuild(isDebug: true, isSimulator: false, isMacOS: false, receiptPath: "/x/receipt"),
-            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receiptPath: "/x/receipt"),
-            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receiptPath: "/x/sandboxReceipt"),
-            NonShippingBuild(isDebug: false, isSimulator: false, isMacOS: true, receiptPath: "/x/receipt")
+            NonShippingBuild(isDebug: true, isSimulator: true, isMacOS: false, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: true, isSimulator: false, isMacOS: false, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receipt: "/x/sandboxReceipt"),
+            NonShippingBuild(isDebug: false, isSimulator: false, isMacOS: true, receipt: "/x/receipt")
         ]
 
         let isDebug: Bool
         let isSimulator: Bool
         let isMacOS: Bool
-        let receiptPath: String
+        let receipt: String
     }
 
     /// Stands in for `Bundle.appStoreReceiptURL`, which cannot be pointed at a
@@ -326,16 +326,11 @@ struct SignalPayloadTests {
     }
 
     /// Regression, caught by the first sim walk of this transport rather than
-    /// by any static check: a simulator ships a receipt file named `receipt`,
-    /// so deriving `isAppStore` from the receipt name reported every simulator
-    /// run as an App Store install. `runContext.channel` exists to separate
-    /// real usage from ours, so that answer put a developer's own device
-    /// inside every App Store filter.
-    ///
-    /// The channel matrix matches the SDK this replaces
-    /// (`Signal+Helpers.swift:109-131`): debug and simulator short-circuit both
-    /// flags, and App Store is the negation of TestFlight rather than a second
-    /// receipt read.
+    /// by any static check: a simulator names its receipt `receipt`, so reading
+    /// the name alone reported every simulator run as an App Store install.
+    /// `runContext.channel` exists to separate real usage from ours, so that
+    /// answer put a developer's own device inside every App Store filter.
+    /// Debug, simulator and macOS short-circuit both flags.
     @Test(
         "Debug, simulator and macOS builds claim neither distribution channel",
         arguments: NonShippingBuild.all
@@ -345,77 +340,49 @@ struct SignalPayloadTests {
             isDebug: build.isDebug,
             isSimulator: build.isSimulator,
             isMacOS: build.isMacOS,
-            receiptPath: build.receiptPath,
-            receiptExists: true
+            receipts: [URL(filePath: build.receipt)]
         )
         #expect(channel.isTestFlight == false)
         #expect(channel.isAppStore == false)
     }
 
-    @Test("A shipping build is TestFlight or App Store, never both, and an absent receipt claims neither")
-    func shippingBuildsClaimExactlyOneChannel() {
-        let testFlight = EnvironmentSnapshot.buildChannel(
+    /// An installed build can be told where its receipt is while no file is
+    /// there, so requiring the file reported TestFlight installs of an
+    /// extension as `dev`. None of these paths exists. An unrecognised name
+    /// stays `dev`, because a wrong `store` pollutes live figures for good,
+    /// and two receipts are an extension's, its own and its containing app's.
+    @Test("A shipping build's channel is the receipt's name, whether or not the file exists", arguments: [
+        (["/absent/StoreKit/sandboxReceipt"], RunContextChannel.beta),
+        (["/absent/StoreKit/receipt"], .store),
+        ([], .dev),
+        (["/absent/StoreKit/sandboxReceipt.old"], .dev),
+        (["/absent/StoreKit/receipt.old"], .dev),
+        (["/absent/sandboxReceipt/unknown"], .dev),
+        (["/absent/StoreKit/receipt", "/absent/StoreKit/sandboxReceipt"], .beta),
+        (["/absent/StoreKit/sandboxReceipt", "/absent/StoreKit/receipt"], .beta)
+    ])
+    func shippingBuildChannelComesFromTheReceiptName(paths: [String], expected: RunContextChannel) {
+        let channel = EnvironmentSnapshot.buildChannel(
             isDebug: false,
             isSimulator: false,
             isMacOS: false,
-            receiptPath: "/var/mobile/Containers/Data/Application/ABC/StoreKit/sandboxReceipt",
-            receiptExists: true
+            receipts: paths.map { URL(filePath: $0) }
         )
-        #expect(testFlight.isTestFlight)
-        #expect(!testFlight.isAppStore)
-
-        let appStore = EnvironmentSnapshot.buildChannel(
-            isDebug: false,
-            isSimulator: false,
-            isMacOS: false,
-            receiptPath: "/var/mobile/Containers/Data/Application/ABC/StoreKit/receipt",
-            receiptExists: true
-        )
-        #expect(!appStore.isTestFlight)
-        #expect(appStore.isAppStore)
-
-        // A Release build Xcode installs straight to a device has no receipt
-        // file on disk: `appStoreReceiptURL` still returns the expected path,
-        // but nothing was ever written there. Claiming App Store by negation
-        // would misfile a developer's own device as a real user; claiming
-        // TestFlight would misfile it into a channel it never went through.
-        let noReceiptFile = EnvironmentSnapshot.buildChannel(
-            isDebug: false,
-            isSimulator: false,
-            isMacOS: false,
-            receiptPath: "/var/mobile/Containers/Data/Application/ABC/StoreKit/receipt",
-            receiptExists: false
-        )
-        #expect(!noReceiptFile.isTestFlight)
-        #expect(!noReceiptFile.isAppStore)
-
-        // A nil path (the rare case `appStoreReceiptURL` itself returns nil)
-        // is the same "nothing to read" case as a path with no file behind it.
-        let missing = EnvironmentSnapshot.buildChannel(
-            isDebug: false,
-            isSimulator: false,
-            isMacOS: false,
-            receiptPath: nil,
-            receiptExists: false
-        )
-        #expect(!missing.isTestFlight)
-        #expect(!missing.isAppStore)
+        #expect(RunContextChannel(isTestFlight: channel.isTestFlight, isAppStore: channel.isAppStore) == expected)
     }
 
-    /// An extension's own bundle holds no receipt, so reading its receipt URL
-    /// reports every App Store install of an extension as `dev`, and
-    /// `testPartition(for:)` then files those users under test data. The
-    /// receipt that answers is the containing app's, two directories up.
+    /// Either bundle may be the only one that names the receipt, so both are
+    /// asked.
     /// ExtensionKit embeds under `Extensions/` rather than `PlugIns/`, so only
     /// the grandparent is checked.
-    @Test("An app extension reads its containing app's receipt", arguments: ["PlugIns", "Extensions"])
-    func appExtensionReadsContainingAppReceipt(embeddedIn directory: String) {
+    @Test("An app extension reads its containing app's receipt and its own", arguments: ["PlugIns", "Extensions"])
+    func appExtensionReadsBothReceipts(embeddedIn directory: String) {
         let app = URL(filePath: "/private/var/containers/Bundle/Application/ABC/Host.app")
         let extensionBundle = app.appending(path: directory).appending(path: "Widget.appex")
 
-        let resolved = EnvironmentSnapshot.receiptURL(forBundleAt: extensionBundle, receiptURL: Self.fakeReceipt)
+        let resolved = EnvironmentSnapshot.receiptURLs(forBundleAt: extensionBundle, receiptURL: Self.fakeReceipt)
 
-        #expect(resolved == Self.fakeReceipt(app))
+        #expect(resolved == [app, extensionBundle].compactMap(Self.fakeReceipt))
     }
 
     @Test("An app bundle and an unrecognised layout both read their own receipt", arguments: [
@@ -427,23 +394,21 @@ struct SignalPayloadTests {
     func unrecognisedLayoutsReadTheirOwnReceipt(path: String) {
         let bundle = URL(filePath: path)
 
-        let resolved = EnvironmentSnapshot.receiptURL(forBundleAt: bundle, receiptURL: Self.fakeReceipt)
+        let resolved = EnvironmentSnapshot.receiptURLs(forBundleAt: bundle, receiptURL: Self.fakeReceipt)
 
-        #expect(resolved == Self.fakeReceipt(bundle))
+        #expect(resolved == [bundle].compactMap(Self.fakeReceipt))
     }
 
-    /// A containing app whose own receipt cannot be resolved falls back to the
-    /// extension's, which answers "neither channel" rather than nothing at all.
     @Test("An extension whose containing app yields no receipt keeps its own")
     func extensionFallsBackWhenContainingAppHasNoReceipt() {
         let app = URL(filePath: "/private/var/containers/Bundle/Application/ABC/Host.app")
         let extensionBundle = app.appending(path: "PlugIns").appending(path: "Widget.appex")
 
-        let resolved = EnvironmentSnapshot.receiptURL(forBundleAt: extensionBundle) { url in
+        let resolved = EnvironmentSnapshot.receiptURLs(forBundleAt: extensionBundle) { url in
             url == extensionBundle ? Self.fakeReceipt(url) : nil
         }
 
-        #expect(resolved == Self.fakeReceipt(extensionBundle))
+        #expect(resolved == [extensionBundle].compactMap(Self.fakeReceipt))
     }
 
     /// Asserts the key *set*, not a sample of it, so a field the audit dropped

@@ -2,11 +2,12 @@ import Foundation
 
 /// Which distribution channel a run came down.
 ///
-/// `dev` is anything that is neither a TestFlight nor an App Store install:
-/// a debug build, a simulator run, or a Release build sideloaded straight to
-/// a device. `EnvironmentSnapshot.current()` is what tells the three apart;
-/// for an app extension it asks the containing app's bundle for the receipt
-/// location, falling back to the extension's own.
+/// `EnvironmentSnapshot.current()` reads it from the receipt's name, not from
+/// whether that file exists: `sandboxReceipt` is `beta`, `receipt` is `store`,
+/// and no name or any other is `dev`. A debug build, a simulator run, and a
+/// macOS run are `dev` whatever the name. For an app extension it reads both
+/// the containing app's bundle and the extension's own, and `sandboxReceipt`
+/// on either is `beta`.
 public enum RunContextChannel: String, Sendable {
     case dev
     case beta
@@ -119,7 +120,8 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
     ///   - locale: Supplies the region and the language the app runs in.
     ///   - processInfo: Supplies the OS version, and the simulator's model
     ///     identifier, whose presence marks a simulator run.
-    ///   - fileManager: Answers whether the receipt file exists.
+    ///   - fileManager: Unused, since the channel does not depend on whether the
+    ///     receipt file exists. Kept so the public signature does not change.
     ///   - preferredLanguages: The user's languages, most preferred first,
     ///     which the preferred language is read from.
     public static func current(
@@ -134,13 +136,11 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         // this a simulator, and its value is the model to report.
         let simulatorModel = processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"]
         let isSimulator = simulatorModel != nil
-        let receipt = receiptPath(in: bundle)
         let distribution = buildChannel(
             isDebug: isDebugBuild,
             isSimulator: isSimulator,
             isMacOS: isMacOSPlatform,
-            receiptPath: receipt,
-            receiptExists: receipt.map(fileManager.fileExists(atPath:)) ?? false
+            receipts: receiptURLs(in: bundle)
         )
         return EnvironmentSnapshot(
             appVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
@@ -185,17 +185,17 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
     /// wrong answer here quietly lets a developer's own simulator into an App
     /// Store filter.
     ///
-    /// Debug and simulator short-circuit both answers, matching the SDK this
-    /// replaces. App Store is a negation, not
-    /// a receipt read: a simulator ships a receipt file named `receipt`, so
-    /// reading the name directly reports every simulator run as App Store,
-    /// which is what the first sim walk of this transport caught. A Release
-    /// build Xcode installs straight to a device has no receipt file at all —
-    /// `appStoreReceiptURL` still returns a path, but nothing exists there —
-    /// so an absent file is neither channel rather than defaulting to App
-    /// Store by the same negation. For an app extension `receiptPath` is the
-    /// location its containing app's bundle gives, falling back to its own;
-    /// see `receiptURL(forBundleAt:receiptURL:)`.
+    /// The answer is each receipt's name, its last path component compared
+    /// exactly: `sandboxReceipt` on any of them is TestFlight, otherwise
+    /// `receipt` is App Store, and any other name or none is neither. Whether a
+    /// file exists there is not asked, since an installed TestFlight build of
+    /// an extension can name a receipt that is not on disk. A development-signed
+    /// install can name `sandboxReceipt` too, so it is not told apart from
+    /// TestFlight.
+    ///
+    /// Debug, simulator and macOS short-circuit both answers: a simulator names
+    /// its receipt `receipt`, so reading the name there reports every simulator
+    /// run as App Store.
     /// `AppTransaction.shared.environment` does not replace this. Apple
     /// documents that both development-signed builds run from Xcode and
     /// TestFlight installs use the sandbox environment, so `.sandbox` cannot
@@ -205,27 +205,26 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         isDebug: Bool,
         isSimulator: Bool,
         isMacOS: Bool,
-        receiptPath: String?,
-        receiptExists: Bool
+        receipts: [URL]
     ) -> (isTestFlight: Bool, isAppStore: Bool) {
-        guard !isDebug, !isSimulator, !isMacOS, receiptExists else { return (false, false) }
-        let isTestFlight = receiptPath?.contains("sandboxReceipt") ?? false
-        return (isTestFlight, !isTestFlight)
+        guard !isDebug, !isSimulator, !isMacOS else { return (false, false) }
+        let names = receipts.map(\.lastPathComponent)
+        let isTestFlight = names.contains("sandboxReceipt")
+        return (isTestFlight, !isTestFlight && names.contains("receipt"))
     }
 
-    /// Where the receipt for the bundle at `bundleURL` lives, asking
-    /// `receiptURL` for a bundle's own answer. Pure over URLs so the
+    /// Where the receipts for the bundle at `bundleURL` live, asking
+    /// `receiptURL` for each bundle's own answer. Pure over URLs so the
     /// resolution is testable on a host that never reads a receipt.
     ///
     /// An `.appex` two directories under an `.app` — `PlugIns/`, or
-    /// `Extensions/` for ExtensionKit — asks the containing app's bundle for
-    /// the receipt location rather than its own. Any other layout, or a
-    /// containing app that gives no location, keeps the bundle's own.
-    static func receiptURL(forBundleAt bundleURL: URL, receiptURL: (URL) -> URL?) -> URL? {
-        guard bundleURL.pathExtension == "appex" else { return receiptURL(bundleURL) }
+    /// `Extensions/` for ExtensionKit — asks both the containing app's bundle
+    /// and its own, because either may be the only one that answers. Any other
+    /// layout asks the bundle alone.
+    static func receiptURLs(forBundleAt bundleURL: URL, receiptURL: (URL) -> URL?) -> [URL] {
         let containingApp = bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-        guard containingApp.pathExtension == "app" else { return receiptURL(bundleURL) }
-        return receiptURL(containingApp) ?? receiptURL(bundleURL)
+        let isEmbedded = bundleURL.pathExtension == "appex" && containingApp.pathExtension == "app"
+        return (isEmbedded ? [containingApp, bundleURL] : [bundleURL]).compactMap(receiptURL)
     }
 
     // MARK: Private
@@ -264,20 +263,19 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         #endif
     }
 
-    /// The receipt location for `bundle`: for an app extension, the
-    /// containing app bundle's `appStoreReceiptURL`, falling back to the
-    /// extension's own when that gives none.
+    /// The receipt locations for `bundle`: its `appStoreReceiptURL` and, for an
+    /// app extension, the containing app bundle's.
     ///
     /// Not read on macOS: `appStoreReceiptURL` is deprecated there in favour of
     /// an async StoreKit call a synchronous snapshot cannot make, and
     /// `buildChannel` answers false for that platform anyway.
-    private static func receiptPath(in bundle: Bundle) -> String? {
+    private static func receiptURLs(in bundle: Bundle) -> [URL] {
         #if os(macOS)
-            nil
+            []
         #else
-            receiptURL(forBundleAt: bundle.bundleURL) { url in
+            receiptURLs(forBundleAt: bundle.bundleURL) { url in
                 url == bundle.bundleURL ? bundle.appStoreReceiptURL : Bundle(url: url)?.appStoreReceiptURL
-            }?.path
+            }
         #endif
     }
 
