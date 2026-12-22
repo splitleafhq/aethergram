@@ -17,7 +17,7 @@ git config core.hooksPath .githooks
 The hooks run `Scripts/scan-for-leaks.sh`, over the staged tree before the commit and over the
 message as it is written. It touches no network and takes milliseconds.
 
-`.githooks/pre-push` is the shared template from splitleafhq/.github, copied byte for byte. It refuses a push whose pushed commit isn't the checked-out HEAD or whose tree has uncommitted changes, so the checks test what is pushed, then runs `Scripts/check`. That runs `Scripts/check-release-heading.sh` for each `v*` tag at HEAD (a tag being pushed is at HEAD), as CI does on a tag push, then `Scripts/run-checks.sh`, so a push cannot fail CI's suite.
+Run `Scripts/check` before a push; a machine without a shared pre-push hook runs it by hand. That runs `Scripts/check-release-heading.sh` for each `v*` tag at HEAD (a tag being pushed is at HEAD), as CI does on a tag push, then `Scripts/run-checks.sh`, so a push cannot fail CI's suite.
 It takes a few minutes.
 
 ## The rule that matters
