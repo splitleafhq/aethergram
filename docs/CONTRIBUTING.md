@@ -20,6 +20,10 @@ message as it is written. It touches no network and takes milliseconds.
 Run `Scripts/check` before a push; a machine without a shared pre-push hook runs it by hand. That runs `Scripts/check-release-heading.sh` for each `v*` tag at HEAD (a tag being pushed is at HEAD), as CI does on a tag push, then `Scripts/run-checks.sh`, so a push cannot fail CI's suite.
 It takes a few minutes.
 
+CI needs a Mac from GitHub, which sometimes has none and fails the run with "The job was not acquired by
+Runner". No test ran, so there is nothing to fix: `.github/workflows/retry-mac.yml` tries again every few
+hours, up to six attempts, for a week, while the commit is still the head of its branch or tag.
+
 ## The rule that matters
 
 **A fix ships with a test that fails without it.** Not a test that passes afterwards, which proves
