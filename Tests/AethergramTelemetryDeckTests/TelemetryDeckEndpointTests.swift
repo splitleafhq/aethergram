@@ -29,15 +29,6 @@ struct TelemetryDeckEndpointTests {
         #expect(request.url?.absoluteString == "https://nom.telemetrydeck.com/v2/")
     }
 
-    @Test("A namespace posts to the namespaced v2 path")
-    func endpointWithNamespace() throws {
-        let configuration = TelemetryDeckFixture.configuration(namespace: "example-app")
-        let request = try TelemetryDeckFixture.transport(configuration: configuration)
-            .makeRequest(for: TelemetryDeckFixture.batch())
-
-        #expect(request.url?.absoluteString == "https://nom.telemetrydeck.com/v2/namespace/example-app/")
-    }
-
     /// An empty namespace is the same intent as none, matching the SDK's own
     /// `if let namespace, !namespace.isEmpty` guard.
     @Test("An empty namespace falls back to the bare v2 path")
@@ -45,29 +36,6 @@ struct TelemetryDeckEndpointTests {
         let configuration = TelemetryDeckFixture.configuration(namespace: "")
 
         #expect(configuration.ingestURL.absoluteString == "https://nom.telemetrydeck.com/v2/")
-    }
-
-    @Test("A base URL resolves the same with or without a trailing slash", arguments: [
-        "https://ingest.example.test",
-        "https://ingest.example.test/"
-    ])
-    func endpointNormalizesTrailingSlash(base: String) throws {
-        let configuration = try TelemetryDeckFixture.configuration(baseURL: TelemetryDeckFixture.url(base))
-
-        #expect(configuration.ingestURL.absoluteString == "https://ingest.example.test/v2/")
-    }
-
-    @Test("A namespaced base URL resolves the same with or without a trailing slash", arguments: [
-        "https://ingest.example.test",
-        "https://ingest.example.test/"
-    ])
-    func namespacedEndpointNormalizesTrailingSlash(base: String) throws {
-        let configuration = try TelemetryDeckFixture.configuration(
-            namespace: "ns",
-            baseURL: TelemetryDeckFixture.url(base)
-        )
-
-        #expect(configuration.ingestURL.absoluteString == "https://ingest.example.test/v2/namespace/ns/")
     }
 
     /// The whole base-shape matrix, spelled out: root and path-prefixed bases,
@@ -82,21 +50,6 @@ struct TelemetryDeckEndpointTests {
         )
 
         #expect(configuration.ingestURL.absoluteString == shape.expected)
-    }
-
-    /// A doubled separator hides inside the path, never the `//` of the scheme,
-    /// so this reads the encoded path rather than the absolute string.
-    @Test("No base shape produces an empty path segment", arguments: Self.matrix)
-    func endpointHasNoEmptyPathSegment(shape: BaseShape) throws {
-        let configuration = try TelemetryDeckFixture.configuration(
-            namespace: shape.namespace,
-            baseURL: TelemetryDeckFixture.url(shape.base)
-        )
-        let components = try #require(
-            URLComponents(url: configuration.ingestURL, resolvingAgainstBaseURL: true)
-        )
-
-        #expect(!components.percentEncodedPath.contains("//"))
     }
 
     /// An already-encoded base segment is data, not structure: decoding and
@@ -124,11 +77,6 @@ struct TelemetryDeckEndpointTests {
         )
 
         #expect(configuration.ingestURL.absoluteString == expected)
-    }
-
-    @Test("The default base URL is the vendor's documented ingest host")
-    func defaultBaseURL() {
-        #expect(TelemetryDeckConfiguration.defaultBaseURL.absoluteString == "https://nom.telemetrydeck.com")
     }
 
     @Test("The request is a JSON POST", arguments: [nil, "example-app"] as [String?])

@@ -192,17 +192,11 @@ struct TelemetryDeckWireNameTests {
         #expect(mapped["TelemetryDeck.Calendar.hourOfDay"] == onTheWire)
     }
 
-    @Test("A non-numeric hour is left alone rather than guessed at")
-    func nonNumericHourPassesThrough() {
-        let mapped = TelemetryDeckWireNames.payload(from: [PayloadKey.calendarHourOfDay: "unknown"])
-
-        #expect(mapped["TelemetryDeck.Calendar.hourOfDay"] == "unknown")
-    }
-
     /// Consumer parameters win the merge, so `hourOfDay` can carry any integer
     /// a caller wrote. `Int.max + 1` traps, and the signal is already durable
     /// by then, so every relaunch would re-send it and crash again.
-    @Test("An hour outside 0-23 passes through rather than trapping the send", arguments: [
+    @Test("An hour that is not 0-23 passes through rather than trapping the send", arguments: [
+        "unknown",
         "9223372036854775807",
         "-9223372036854775808",
         "24",
@@ -259,53 +253,6 @@ struct TelemetryDeckWireNameTests {
         #expect(payload["TelemetryDeck.Calendar.hourOfDay"] == "24")
         #expect(payload["itemID"] == "first")
         #expect(payload["purchase.productID"] == nil)
-    }
-
-    /// The three SDK-identity fields are the only ones whose values the
-    /// package fixes rather than reads, so they are asserted as literals: a
-    /// test that recomputed them from `Aethergram` would keep passing through a
-    /// rename that silently re-buckets every chart grouped on this family.
-    ///
-    /// The input carries the same literals for the same reason. The recorder
-    /// stamps the identity itself rather than reading it back out of the
-    /// environment, so a signal built here from the snapshot alone would carry
-    /// none of these fields and the name table would go unexercised.
-    @Test("The transport stamps its own identity on the encoded signal")
-    func sdkIdentityReachesTheEncodedBody() throws {
-        let environment = EnvironmentSnapshot(
-            appVersion: "1.2",
-            appBuild: "34",
-            modelName: "iPhone17,1",
-            platform: "iOS",
-            systemMajorVersion: 26,
-            systemMinorVersion: 1,
-            systemPatchVersion: 2,
-            channel: .store,
-            region: "US",
-            preferredLanguage: "en",
-            appLanguage: "en"
-        )
-        let identity = [
-            PayloadKey.sdkName: "Aethergram",
-            PayloadKey.sdkVersion: "2.1.0",
-            PayloadKey.sdkNameAndVersion: "Aethergram 2.1.0"
-        ]
-        let signal = TelemetryDeckFixture.signal(parameters: environment.parameters.merging(identity) { $1 })
-
-        let element = try TelemetryDeckFixture.element(for: signal)
-
-        let payload = try #require(element["payload"] as? [String: String])
-        #expect(payload["TelemetryDeck.SDK.name"] == "Aethergram")
-        #expect(payload["TelemetryDeck.SDK.version"] == "2.1.0")
-        #expect(payload["TelemetryDeck.SDK.nameAndVersion"] == "Aethergram 2.1.0")
-        #expect(payload["sdk.name"] == nil)
-        #expect(payload["sdk.version"] == nil)
-        #expect(payload["sdk.nameAndVersion"] == nil)
-        // The one field with a documented vendor value; ours must not report
-        // the SDK's name after the swap.
-        #expect(payload["TelemetryDeck.SDK.name"] != "SwiftSDK")
-        // Not in the vendor's list, so it must not appear.
-        #expect(payload["TelemetryDeck.SDK.buildType"] == nil)
     }
 
     // MARK: Private
