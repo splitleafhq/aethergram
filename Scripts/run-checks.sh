@@ -44,9 +44,11 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/aethergram-checks.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # Each shape the file scan refuses is assembled at run time, from a printf argument or `$FOREIGN`,
-# so no line of this file carries one and the scan exempts none of it. `$FOREIGN` has the fewest
-# digits the scan reads as a foreign issue number, so a scan that raises that floor fails here.
-FOREIGN=100
+# so no line of this file carries one and the scan exempts none of it. `$FOREIGN` is the lowest
+# number the scan reads as a foreign issue number and `$OWN` the highest it lets pass, so a scan that
+# moves that floor fails here.
+FOREIGN=200
+OWN=199
 
 it "a leak staged then reverted in the working tree is still refused"
 CLONE="$TMP/clone"
@@ -162,6 +164,15 @@ if OUT="$("$ROOT/Scripts/scan-for-leaks.sh" --message "$TMP/clean" 2>&1)"; then
 else
     printf '%s\n' "$OUT"
     fail "a clean message was refused"
+fi
+
+it "this repo's own issue numbers are accepted"
+printf 'fix: a thing (#%s)\n\nCloses #%s\n' "$OWN" "$OWN" > "$TMP/own-number"
+if OUT="$("$ROOT/Scripts/scan-for-leaks.sh" --message "$TMP/own-number" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "a message naming this repo's own issue was refused"
 fi
 
 # One row a shape the message scan refuses, as the subject or in the body. A refused message names

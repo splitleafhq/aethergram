@@ -44,11 +44,15 @@ die() { printf 'scan-for-leaks: %s\n' "$1" >&2; exit 2; }
 # owner/repo#N, spelled as a URL. Defined once so the file tier and MESSAGE_RE agree.
 ISSUE_URL_RE='github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/(issues|pull)/[0-9]+'
 
+# A bare issue number from 200 on, almost never this repo's, which has not come that far. Raise the floor before
+# they reach it, or every commit that names one is refused.
+FOREIGN_NUMBER_RE='#([2-9][0-9]{2}|[0-9]{4,})'
+
 # What a message must not carry: the tracked-file shapes, plus the trailer keys that only ever
 # appear in one. Trailers stay out of the file tier, where a doc naming the shape would refuse
 # itself. Their keys are matched in any case, and apart, because `-i` over the rest would let the
 # record-id shape match inside ordinary words.
-MESSAGE_RE="/Users/[a-zA-Z0-9]|/home/[a-zA-Z]|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+#[0-9]+|#[0-9]{3,}|(DR|RL)-[0-9]{3}|$ISSUE_URL_RE"
+MESSAGE_RE="/Users/[a-zA-Z0-9]|/home/[a-zA-Z]|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}|[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+#[0-9]+|$FOREIGN_NUMBER_RE|(DR|RL)-[0-9]{3}|$ISSUE_URL_RE"
 TRAILER_RE='^[A-Za-z][A-Za-z0-9-]*-Session(-Id)?:'
 
 # A co-author trailer in the form GitHub credits, a name and one address, names a person, and
@@ -62,7 +66,7 @@ COAUTHOR_RE='^co-authored-by:[ ]*[^<> ][^<>]*<[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z][
 AGENT_COAUTHOR_RE='\[bot\]|<(no-?reply@[^>]*|[^>]*@anthropic\.com)>'
 
 # GitHub writes one subject itself, on a web merge that runs no hook: `Merge pull request #N from
-# <owner>/<branch>`. Its number past 99 would otherwise fail every later history scan, and history
+# <owner>/<branch>`. Its number past 199 would otherwise fail every later history scan, and history
 # cannot be rewritten. Only that number, in that place, on the subject of a commit with two parents,
 # is removed before the scan; the rest of the subject is still read. Lines carry the `%H ` prefix
 # the history tier adds.
@@ -130,8 +134,7 @@ scan "absolute home path" '/Users/[a-zA-Z0-9]|/home/[a-zA-Z]' || FOUND=1
 scan "email address" '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' || FOUND=1
 # owner/repo#N pointing somewhere else is how one repo's issue history reaches a public commit.
 scan "cross-repo issue reference" '[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+#[0-9]+' || FOUND=1
-# A bare three-or-more-digit issue number is almost never this repo's, which numbers from 1.
-scan "foreign issue number" '#[0-9]{3,}' || FOUND=1
+scan "foreign issue number" "$FOREIGN_NUMBER_RE" || FOUND=1
 # Decision-record and ruling ids point into a private doc tree and mean nothing published.
 scan "private record reference" '(DR|RL)-[0-9]{3}' || FOUND=1
 scan "issue or pull request URL" "$ISSUE_URL_RE" || FOUND=1
