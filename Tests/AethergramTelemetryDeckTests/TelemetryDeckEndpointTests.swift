@@ -79,12 +79,13 @@ struct TelemetryDeckEndpointTests {
         #expect(configuration.ingestURL.absoluteString == expected)
     }
 
-    @Test("The request is a JSON POST", arguments: [nil, "example-app"] as [String?])
+    @Test("The request is a JSON POST to the configured endpoint", arguments: [nil, "example-app"] as [String?])
     func requestMethodAndContentType(namespace: String?) throws {
         let configuration = TelemetryDeckFixture.configuration(namespace: namespace)
         let request = try TelemetryDeckFixture.transport(configuration: configuration)
             .makeRequest(for: TelemetryDeckFixture.batch())
 
+        #expect(request.url == configuration.ingestURL)
         #expect(request.httpMethod == "POST")
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
     }

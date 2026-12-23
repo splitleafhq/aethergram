@@ -1,5 +1,6 @@
 @testable import AethergramCore
 import Foundation
+import Testing
 
 /// The real `FileSignalQueueStorage` behind a call counter.
 ///
@@ -46,7 +47,13 @@ final class RecordingQueueStorage: SignalQueueStorage, @unchecked Sendable {
     /// rather than anything the recorder still holds in memory.
     var signalsOnDisk: [Signal] {
         settle?()
-        return (try? FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).load()) ?? []
+        do {
+            return try FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).load()
+        } catch {
+            // An empty answer here would pass every assertion that an erase left nothing.
+            Issue.record(error)
+            return []
+        }
     }
 
     var persistCallCount: Int {

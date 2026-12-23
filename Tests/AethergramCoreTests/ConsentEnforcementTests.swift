@@ -89,6 +89,25 @@ struct ConsentEnforcementTests {
         #expect(fixture.retention.saved.isEmpty)
     }
 
+    /// The first answer a process hands over is how a decline made while it
+    /// was not running reaches what an earlier one left on disk.
+    @Test(
+        "An answer that is not a grant erases the queue an earlier process left",
+        arguments: [ConsentState.neverAsked, .declined]
+    )
+    func firstAnswerErasesAnEarlierProcessesQueue(state: ConsentState) throws {
+        let directory = try #require(TestTempDirectory.url)
+        let start = try testDate(year: 2026, month: 1, day: 5)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
+            .persist([Signal(name: "earlier", parameters: [:], sessionID: "session-a", recordedAt: start)])
+        let fixture = makeFixture(directory: directory, now: fixedClock(at: start))
+        #expect(fixture.storage.fileExists)
+
+        fixture.recorder.updateConsent(state)
+
+        #expect(!fixture.storage.fileExists)
+    }
+
     /// Session boundaries are the other write path. A counter that advanced
     /// before the grant would survive as collected data even though nothing
     /// was ever sent. A session begun then is not a new install either: the
