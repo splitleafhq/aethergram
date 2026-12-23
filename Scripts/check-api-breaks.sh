@@ -9,8 +9,8 @@
 # diagnosed against each other. The digester reports removals and changes; it never reports an
 # addition, so an addition slipping into a patch passes this gate.
 #
-#   --base     the release to compare against, a `vX.Y.Z` tag. Default: the latest one reachable
-#              from HEAD.
+#   --base     the release to compare against, a `vX.Y.Z` tag. Default: the latest one before HEAD,
+#              so a commit already tagged for its release is not compared with itself.
 #   --head     the ref to check. Default: the working tree, uncommitted edits included.
 #   --release  the version being prepared. Default: the version in the top `## X.Y.Z` heading of
 #              docs/CHANGELOG.md at the head. A heading equal to the base means no release entry has
@@ -67,8 +67,8 @@ compare_versions() {
     echo 0
 }
 
-[ -n "$BASE" ] || BASE="$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null)" \
-    || die "no release tag reachable from HEAD; a shallow or tagless clone cannot run this gate"
+[ -n "$BASE" ] || BASE="$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null)" \
+    || die "no release tag before HEAD; a shallow or tagless clone cannot run this gate"
 BASE_VERSION="${BASE#v}"
 is_version "$BASE_VERSION" || die "base $BASE is not a vX.Y.Z tag"
 BASE_SHA="$(git -C "$ROOT" rev-parse --verify --quiet "$BASE^{commit}")" || die "no commit for $BASE"

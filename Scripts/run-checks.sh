@@ -717,6 +717,18 @@ else
     pass
 fi
 
+it "a commit tagged for its release is compared with the release before it"
+TAGGED="$TMP/tagged"
+git clone -q --no-checkout "$ROOT" "$TAGGED" && git -C "$TAGGED" checkout -q v0.3.0 \
+    && cp "$ROOT/Scripts/check-api-breaks.sh" "$TAGGED/Scripts/"
+OUT="$("$TAGGED/Scripts/check-api-breaks.sh" --scratch "$API" --head HEAD --release 0.3.0 2>&1)"; GATE_RC=$?
+if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
+    printf '%s\n' "$OUT"
+    fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
+else
+    pass
+fi
+
 it "a patch that moved nothing reports no break"
 OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
 if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
