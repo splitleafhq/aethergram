@@ -210,14 +210,17 @@ public final class SignalRecorder: Sendable {
     /// queue is durable rather than why this call blocks.
     ///
     /// Blocks the caller until every queue write submitted before the call
-    /// has reached the store. A write submitted after the call, from any
+    /// has reached the store, after asking once more for a queue that could
+    /// not be read. A write submitted after the call, from any
     /// thread, is not promised by the return, and lengthens the wait by at
     /// most one store call. It does not wait for the send.
     public func flush() {
         requireNoReentry()
         // The consumer calls this on its way out of an active cycle, which is
         // the one moment a not-yet-written queue would be lost rather than
-        // merely late.
+        // merely late. So a queue that could not be read is asked for here,
+        // where a retry owed would put off the drain that asks otherwise.
+        lock.withLock { if $0.gateOpen { restoreQueueIfNeeded(&$0) } }
         writer.waitForPendingWrites()
         startDrain(after: 0)
     }
@@ -250,7 +253,9 @@ public final class SignalRecorder: Sendable {
     public func flushAndWait() async {
         requireNoReentry()
         let (pass, preempted): (Task<Void, Never>?, Task<Void, Never>?) = lock.withLock { current in
-            guard current.gateOpen, Self.secondsOwed(current.retryNotBefore) == 0 else { return (nil, nil) }
+            guard current.gateOpen else { return (nil, nil) }
+            restoreQueueIfNeeded(&current)
+            guard Self.secondsOwed(current.retryNotBefore) == 0 else { return (nil, nil) }
             let preempted = scheduleDrain(&current, after: 0)
             return (current.drain?.task, preempted)
         }
@@ -391,11 +396,11 @@ public final class SignalRecorder: Sendable {
         /// The last id handed to a drain. Monotonic, so an id a task holds is
         /// never the one a later task was given.
         var lastDrainID = 0
-        /// How many signals at the front of `pending` the drain has handed to
-        /// the transport. A count, because two signals recorded alike are
-        /// equal: removing what was sent by value could take the signal that
-        /// replaced it. An overflow during the send lowers it.
-        var inFlight = 0
+        /// Where in `pending` the batch the drain handed to the transport is.
+        /// Positions, because two signals recorded alike are equal: removing
+        /// what was sent by value could take the signal that replaced it. An
+        /// overflow during the send moves it down, and a restore moves it up.
+        var inFlight = 0 ..< 0
         var consecutiveFailures = 0
         /// When the next attempt is owed, after a failure. Tracked apart from
         /// the coalescing delay because the two answer different questions: a
@@ -444,7 +449,7 @@ public final class SignalRecorder: Sendable {
             let overflow = pending.count - limit
             guard overflow > 0 else { return 0 }
             pending.removeFirst(overflow)
-            inFlight = max(0, inFlight - overflow)
+            inFlight = max(0, inFlight.lowerBound - overflow) ..< max(0, inFlight.upperBound - overflow)
             return overflow
         }
 
@@ -647,7 +652,7 @@ public final class SignalRecorder: Sendable {
                 return nil
             }
             let signals = Array(current.pending.prefix(configuration.batchSize))
-            current.inFlight = signals.count
+            current.inFlight = 0 ..< signals.count
             return SignalBatch(signals: signals, clientUser: clientUser)
         }
     }
@@ -663,8 +668,8 @@ public final class SignalRecorder: Sendable {
             guard current.drainHolds(slot) else { return nil }
             switch outcome {
             case .delivered, .permanent:
-                current.pending.removeFirst(current.inFlight)
-                current.inFlight = 0
+                current.pending.removeSubrange(current.inFlight)
+                current.inFlight = 0 ..< 0
                 current.consecutiveFailures = 0
                 current.retryNotBefore = nil
                 persistQueue(current)
@@ -672,7 +677,7 @@ public final class SignalRecorder: Sendable {
                 defer { current.droppedInOverflow = 0 }
                 return current.droppedInOverflow
             case .retryable:
-                current.inFlight = 0
+                current.inFlight = 0 ..< 0
                 oweRetry(&current)
                 return 0
             }
@@ -731,10 +736,10 @@ public final class SignalRecorder: Sendable {
 
     /// Reads the durable queue back, once: an erase leaves it read, so a
     /// regrant cannot restore what the erase was told to drop. A load that
-    /// throws is asked again at the next grant, record, or claim. Signals
-    /// persisted by a process the OS killed go ahead of anything this process
-    /// has recorded, so order survives the kill, and behind a batch already
-    /// in flight, whose verdict removes it by its count from the front.
+    /// throws is asked again at the next grant, record, claim, or flush.
+    /// Signals persisted by a process the OS killed go ahead of everything
+    /// this process has recorded, a batch in flight included, so what an
+    /// overflow drops is the oldest there is.
     private func restoreQueueIfNeeded(_ state: inout State) {
         guard !state.queueRestored else { return }
         let restored: [Signal]
@@ -750,7 +755,8 @@ public final class SignalRecorder: Sendable {
         }
         state.queueRestored = true
         let recordedBefore = !state.pending.isEmpty
-        state.pending.insert(contentsOf: restored, at: state.inFlight)
+        state.pending.insert(contentsOf: restored, at: 0)
+        state.inFlight = state.inFlight.lowerBound + restored.count ..< state.inFlight.upperBound + restored.count
         // Oldest-first, matching enqueue's eviction: a queue file written under
         // a higher limit must not transmit past the cap now in force.
         let overflow = state.evictOldest(past: configuration.queueLimit)

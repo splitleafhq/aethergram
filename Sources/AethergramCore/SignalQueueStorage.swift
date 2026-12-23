@@ -23,9 +23,10 @@ public protocol SignalQueueStorage: Sendable {
     ///
     /// Throw when a queue may be there and cannot be read now, such as a file
     /// still protected or a container out of reach. The recorder then writes
-    /// nothing over it and asks again, at the next grant, record, or send,
-    /// until a load returns or an erase replaces it. What it records meanwhile
-    /// is sent from memory.
+    /// nothing over it and asks again, at the next grant, record, flush, or
+    /// send, until a load returns or an erase replaces it. What it records
+    /// meanwhile is sent from memory. Answering with an empty queue instead
+    /// has the next write replace the one that could not be read.
     ///
     /// `Signal`'s `Codable` form is not API: a conformance that stores it
     /// encoded must treat a decode failure as an empty queue rather than
