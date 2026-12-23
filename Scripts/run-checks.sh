@@ -349,6 +349,75 @@ else
     fail "the diff a verbose commit appends was scanned"
 fi
 
+# The api-break gate builds six versions of the package in a scratch directory of its own and shares
+# nothing with the gates below, so it runs beside them: it is half the time the checks take. Its
+# lines and its counts are read back before the suite, whose timed tests want the machine quiet.
+#
+# Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
+# and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
+API="$TMP/api"
+api_gate() { "$ROOT/Scripts/check-api-breaks.sh" --scratch "$API" "$@"; }
+api_checks() {
+    it "the break 0.3.0 made is refused when declared a patch"
+    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.2.2 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 1 ]; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC rather than 1 on a break declared a patch"
+    elif ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed' \
+        || ! printf '%s\n' "$OUT" | grep -q 'Signal.init(name:parameters:floatValue:recordedAt:) has been removed'; then
+        printf '%s\n' "$OUT"
+        fail "the gate refused without naming the removed property and initializer"
+    else
+        pass
+    fi
+
+    it "the same break passes, and is still listed, when declared a 0.x minor"
+    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed'; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or did not list the break a minor may make"
+    else
+        pass
+    fi
+
+    it "a commit tagged for its release is compared with the release before it"
+    TAGGED="$TMP/tagged"
+    git clone -q --no-checkout "$ROOT" "$TAGGED" && git -C "$TAGGED" checkout -q v0.3.0 \
+        && cp "$ROOT/Scripts/check-api-breaks.sh" "$TAGGED/Scripts/"
+    OUT="$("$TAGGED/Scripts/check-api-breaks.sh" --scratch "$API" --head HEAD --release 0.3.0 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
+    else
+        pass
+    fi
+
+    it "a patch that moved nothing reports no break"
+    OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or found a break between 0.3.1 and 0.3.2"
+    else
+        pass
+    fi
+
+    it "the working tree breaks nothing its CHANGELOG entry does not allow"
+    if OUT="$(api_gate 2>&1)"; then
+        printf '%s\n' "$OUT" | sed 's/^/        /'
+        pass
+    else
+        printf '%s\n' "$OUT"
+        fail "Scripts/check-api-breaks.sh refused the working tree against the last release"
+    fi
+}
+(
+    PASS=0
+    FAIL=0
+    api_checks
+    printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/api-counts"
+) > "$TMP/api-checks.log" 2>&1 &
+API_PID=$!
+
 printf '\nbuild gates\n'
 
 # `swift test` compiles the host in debug, so the iOS arms, the release arm of `#if DEBUG`, and
@@ -624,65 +693,6 @@ else
     pass
 fi
 
-printf '\napi-break gate\n'
-
-# Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
-# and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
-API="$TMP/api"
-api_gate() { "$ROOT/Scripts/check-api-breaks.sh" --scratch "$API" "$@"; }
-
-it "the break 0.3.0 made is refused when declared a patch"
-OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.2.2 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 1 ]; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC rather than 1 on a break declared a patch"
-elif ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed' \
-    || ! printf '%s\n' "$OUT" | grep -q 'Signal.init(name:parameters:floatValue:recordedAt:) has been removed'; then
-    printf '%s\n' "$OUT"
-    fail "the gate refused without naming the removed property and initializer"
-else
-    pass
-fi
-
-it "the same break passes, and is still listed, when declared a 0.x minor"
-OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed'; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC or did not list the break a minor may make"
-else
-    pass
-fi
-
-it "a commit tagged for its release is compared with the release before it"
-TAGGED="$TMP/tagged"
-git clone -q --no-checkout "$ROOT" "$TAGGED" && git -C "$TAGGED" checkout -q v0.3.0 \
-    && cp "$ROOT/Scripts/check-api-breaks.sh" "$TAGGED/Scripts/"
-OUT="$("$TAGGED/Scripts/check-api-breaks.sh" --scratch "$API" --head HEAD --release 0.3.0 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
-else
-    pass
-fi
-
-it "a patch that moved nothing reports no break"
-OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC or found a break between 0.3.1 and 0.3.2"
-else
-    pass
-fi
-
-it "the working tree breaks nothing its CHANGELOG entry does not allow"
-if OUT="$(api_gate 2>&1)"; then
-    printf '%s\n' "$OUT" | sed 's/^/        /'
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "Scripts/check-api-breaks.sh refused the working tree against the last release"
-fi
-
 printf '\nrelease heading gate\n'
 
 # CI runs the check on a tag push only, so every refusal it can make is proved here, on each run.
@@ -809,6 +819,18 @@ if OUT="$("$ROOT/Scripts/check-version-stamp.sh" 2>&1)"; then
 else
     printf '%s\n' "$OUT"
     fail "Scripts/check-version-stamp.sh refused the working tree"
+fi
+
+printf '\napi-break gate\n'
+wait "$API_PID"
+cat "$TMP/api-checks.log"
+it "the api-break gate ran to its end"
+if read -r API_PASS API_FAIL 2>/dev/null < "$TMP/api-counts"; then
+    PASS=$((PASS + API_PASS))
+    FAIL=$((FAIL + API_FAIL))
+    pass
+else
+    fail "it stopped before it counted its results"
 fi
 
 printf '\nswift test\n'
