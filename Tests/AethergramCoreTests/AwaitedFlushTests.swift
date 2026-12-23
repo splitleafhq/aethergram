@@ -69,7 +69,7 @@ struct AwaitedFlushTests {
         let recorder = try makeRecorder(transport: transport, storage: GatedQueueStorage())
         recorder.updateConsent(.granted)
         recorder.record("a")
-        await recorder.drain()
+        await recorder.flushAndWait()
         try #require(recorder.secondsUntilRetry > 60)
 
         #expect(await flushReturns(recorder, within: 1))

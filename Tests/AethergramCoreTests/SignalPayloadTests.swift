@@ -57,7 +57,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.recordedAt == saturday)
@@ -99,7 +99,7 @@ struct SignalPayloadTests {
                 PayloadKey.sdkName: "caller-wins"
             ]
         )
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.appVersion] == "caller-wins")
@@ -140,7 +140,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.sdkName] == "Aethergram")
@@ -156,7 +156,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.calendarHourOfDay] == "9")
@@ -242,7 +242,7 @@ struct SignalPayloadTests {
         )
         fixture.recorder.recordError(id: "decode.failure")
         fixture.recorder.recordNewInstallDetected()
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == [
             "prefix.thing.happened",
@@ -260,7 +260,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.recordError(id: "decode.failure", parameters: ["stage": "restore"])
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.errorID] == "decode.failure")
@@ -317,7 +317,7 @@ struct SignalPayloadTests {
                 price: 1200
             )
         )
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.floatValue == 1200)

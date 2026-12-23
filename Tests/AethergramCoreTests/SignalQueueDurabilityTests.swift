@@ -39,7 +39,7 @@ struct SignalQueueDurabilityTests {
         let revived = makeFixture(directory: directory, now: steppingClock(from: revivedStart))
         revived.recorder.updateConsent(.granted)
         revived.recorder.record("new.c")
-        await revived.recorder.drain()
+        await revived.recorder.flushAndWait()
         await revived.recorder.writer.awaitPendingWrites()
 
         #expect(deadTransport.sendCount == 0)
@@ -76,7 +76,7 @@ struct SignalQueueDurabilityTests {
         revived.recorder.updateConsent(.granted)
         revived.recorder.beginSession()
         revived.recorder.record("new")
-        await revived.recorder.drain()
+        await revived.recorder.flushAndWait()
 
         // One batch, so a session stamped at send time would hand both signals
         // the identifier the second process opened.
@@ -101,7 +101,7 @@ struct SignalQueueDurabilityTests {
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
         fixture.recorder.record("beta")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         // One attempt, then the loop stops rather than spinning on a
         // transport that just refused.
@@ -137,7 +137,7 @@ struct SignalQueueDurabilityTests {
         fixture.recorder.record("alpha")
         #expect(fixture.storage.fileExists)
 
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(transport.sentSignalNames == ["alpha"])
         #expect(fixture.storage.signalsOnDisk.isEmpty)
@@ -198,7 +198,7 @@ struct SignalQueueDurabilityTests {
         }
 
         #expect(fixture.storage.signalsOnDisk.map(\.name) == ["signal.2", "signal.3", "signal.4"])
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sentSignalNames == ["signal.2", "signal.3", "signal.4"])
     }
 
@@ -206,7 +206,7 @@ struct SignalQueueDurabilityTests {
     /// a rescued queue ahead of its snapshot, can hold more than the cap now
     /// in force. The restore trims it oldest-first and writes the trimmed
     /// queue back before anything is sent. The removal after a delivered batch
-    /// counts evictions since its claim, so it must take exactly the batch —
+    /// counts what is still in flight, so it must take exactly the batch —
     /// resending the oldest survivor or dropping the newest are the failures.
     @Test("A restored queue past the cap loses its oldest, and a delivery after removes only what it sent")
     func restoredQueuePastTheCapLosesItsOldest() async throws {
@@ -233,7 +233,7 @@ struct SignalQueueDurabilityTests {
         transport.duringFirstSend = { onDiskDuringFirstSend.names = storage.signalsOnDisk.map(\.name) }
 
         recorder.updateConsent(.granted)
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         #expect(onDiskDuringFirstSend.names == ["old.2", "old.3", "old.4"])
         #expect(transport.batches.map { $0.signals.map(\.name) } == [["old.2", "old.3"], ["old.4"]])
@@ -244,8 +244,8 @@ struct SignalQueueDurabilityTests {
     /// queue no longer starts with the batch in flight. Part of that batch is
     /// still there and part of it is gone, and no comparison of the signals
     /// themselves can say which: the clock is the host's and need not advance,
-    /// so two signals recorded alike are equal. Only a count of what was
-    /// evicted since the claim tells them apart.
+    /// so two signals recorded alike are equal. Only a count of what is still
+    /// in flight tells them apart.
     ///
     /// Every signal here is deliberately equal to every other, and three sends
     /// is the only correct total: two says the mid-send record was dropped
@@ -279,7 +279,7 @@ struct SignalQueueDurabilityTests {
         // Takes the queue one past its cap while the batch above is in flight,
         // so the eviction drops a signal that batch already carried.
         transport.duringFirstSend = { recorder.record("x") }
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         let sent = transport.sentSignals
         #expect(sent.count == 3)
@@ -408,7 +408,7 @@ struct SignalQueueDurabilityTests {
         let fixture = makeFixture(directory: directory, now: steppingClock(from: start))
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == ["alpha"])
     }

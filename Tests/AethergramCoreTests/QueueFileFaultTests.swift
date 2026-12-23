@@ -132,7 +132,7 @@ struct QueueFileFaultTests {
         )
 
         recorder.updateConsent(.granted)
-        await recorder.drain()
+        await recorder.flushAndWait()
         await recorder.writer.awaitPendingWrites()
 
         let kept = Array(names.suffix(3))

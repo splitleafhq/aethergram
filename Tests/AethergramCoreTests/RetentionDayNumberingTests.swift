@@ -265,7 +265,7 @@ struct RetentionDayNumberingTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         fixture.recorder.beginSession()
 
         let signal = try #require(fixture.transport.sentSignals.first)

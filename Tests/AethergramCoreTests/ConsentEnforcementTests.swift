@@ -72,7 +72,7 @@ struct ConsentEnforcementTests {
             )
         )
         fixture.recorder.recordNewInstallDetected()
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sendCount == 0)
         #expect(fixture.storage.persistCallCount == 0)
@@ -119,7 +119,7 @@ struct ConsentEnforcementTests {
         for name in names {
             fixture.recorder.record(name)
         }
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sendCount == 1)
         #expect(fixture.transport.sentSignalNames == names)
@@ -166,7 +166,7 @@ struct ConsentEnforcementTests {
         #expect(fixture.retention.clearCallCount == 1)
         #expect(fixture.retention.record == nil)
 
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sendCount == 0)
     }
 
@@ -188,11 +188,11 @@ struct ConsentEnforcementTests {
         fixture.recorder.record("beta")
         fixture.recorder.updateConsent(.declined)
 
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sendCount == 0)
 
         fixture.recorder.updateConsent(.granted)
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sendCount == 0)
         #expect(fixture.storage.signalsOnDisk.isEmpty)
     }
@@ -237,7 +237,7 @@ struct ConsentEnforcementTests {
         #expect(storage.survivingSignals.count == 3)
 
         recorder.updateConsent(.granted)
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         #expect(transport.sendCount == 0)
         #expect(transport.sentSignalNames.isEmpty)
@@ -245,7 +245,7 @@ struct ConsentEnforcementTests {
         // `enqueue` restores the queue too, so a fresh record under the new
         // grant must carry only itself out.
         recorder.record("fresh")
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         #expect(transport.sentSignalNames == ["fresh"])
     }
@@ -282,11 +282,11 @@ struct ConsentEnforcementTests {
 
         // Consent is untouched by a reset, so the gate is open and only the
         // no-re-read guard stands between the survivors and the transport.
-        await recorder.drain()
+        await recorder.flushAndWait()
         #expect(transport.sentSignalNames.isEmpty)
 
         recorder.record("fresh")
-        await recorder.drain()
+        await recorder.flushAndWait()
         #expect(transport.sentSignalNames == ["fresh"])
     }
 
@@ -319,7 +319,7 @@ struct ConsentEnforcementTests {
         #expect(fixture.retention.record == nil)
         #expect(fixture.retention.clearCallCount == 1)
 
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sendCount == 0)
     }
 
@@ -328,16 +328,20 @@ struct ConsentEnforcementTests {
     /// answer that on its own: `reset()` erases without moving it.
     ///
     /// `apply` removes by count rather than by value: the front of the queue
-    /// goes for as much as the batch carried. The erase generation is what
-    /// tells a verdict on the erased queue from one on the queue that replaced
-    /// it, and without that gate this verdict takes one signal off a queue it
-    /// never indexed — the record made after the erase, which was never sent.
-    @Test("An outcome for an erased batch cannot drop what replaced it", arguments: Erasure.allCases)
-    func outcomeForAnErasedBatchLeavesTheNewQueueAlone(erasure: Erasure) async throws {
+    /// goes for as much as the batch carried. The drain's hold on the slot is
+    /// what tells a verdict on the erased queue from one on the queue that
+    /// replaced it. Without it a delivery takes the record made after the
+    /// erase, which was never sent, and the failure a cancelled request
+    /// answers with owes that record a backoff.
+    @Test(
+        "An outcome for an erased batch neither drops nor delays what replaced it",
+        arguments: Erasure.allCases, [TransportOutcome.delivered, .retryable(reason: "cancelled")]
+    )
+    func outcomeForAnErasedBatchLeavesTheNewQueueAlone(erasure: Erasure, outcome: TransportOutcome) async throws {
         let directory = try #require(TestTempDirectory.url)
         let noon = try testDate(year: 2026, month: 1, day: 5)
         let storage = RecordingQueueStorage(directory: directory)
-        let transport = MidSendTransport()
+        let transport = MidSendTransport(outcome: outcome)
         let recorder = SignalRecorder(
             configuration: testConfiguration(),
             transport: transport,
@@ -356,14 +360,15 @@ struct ConsentEnforcementTests {
             erasure.apply(to: recorder)
             recorder.record("alpha")
         }
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         let sent = try #require(transport.sentSignals.first)
         #expect(transport.sendCount == 1)
+        #expect(recorder.secondsUntilRetry == 0)
         // The survivor is the record made after the erase, and the fixed clock
         // leaves it matching the batch this verdict was for in everything but
         // the session the erase re-minted. It is what a removal that skips the
-        // generation gate drops.
+        // slot check drops.
         let onDisk = storage.signalsOnDisk
         #expect(onDisk.count == 1)
         let survivor = try #require(onDisk.first)
@@ -372,7 +377,7 @@ struct ConsentEnforcementTests {
         #expect(survivor.sessionID != sent.sessionID)
 
         // Still deliverable, rather than merely still on disk.
-        await recorder.drain()
+        await recorder.flushAndWait()
         #expect(transport.sentSignals == [sent, survivor])
     }
 
@@ -387,7 +392,7 @@ struct ConsentEnforcementTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let early = try #require(fixture.transport.sentSignals.first)
         #expect(!early.sessionID.isEmpty)
@@ -396,7 +401,7 @@ struct ConsentEnforcementTests {
         // replaces it rather than filling a blank.
         fixture.recorder.beginSession()
         fixture.recorder.record("beta")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let later = try #require(fixture.transport.sentSignals.last)
         #expect(later.sessionID != early.sessionID)
@@ -413,12 +418,12 @@ struct ConsentEnforcementTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         let before = try #require(fixture.transport.sentSignals.first).sessionID
 
         erasure.apply(to: fixture.recorder)
         fixture.recorder.record("beta")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let after = try #require(fixture.transport.sentSignals.last).sessionID
         #expect(!before.isEmpty)

@@ -33,7 +33,7 @@ struct ResetWhileClosedTests {
             after = Self.layers(fixture)
         }
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(after == before)
         #expect(fixture.transport.sentSignalNames == ["after"])
@@ -94,13 +94,13 @@ struct ResetWhileClosedTests {
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.beginSession()
         fixture.recorder.record("before")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         fixture.recorder.resetClosingCollection {
             Self.onAnotherThread { fixture.recorder.record("during") }
         }
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let sent = fixture.transport.sentSignals
         #expect(sent.map(\.name) == ["before", "after"])
@@ -144,7 +144,7 @@ struct ResetWhileClosedTests {
         }
         fixture.recorder.record("after")
         fixture.recorder.beginSession()
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sendCount == 0)
         #expect(fixture.storage.persistCallCount == persistsBefore)
@@ -164,7 +164,7 @@ struct ResetWhileClosedTests {
             Self.onAnotherThread { fixture.recorder.record("between") }
         }
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == ["after"])
         #expect(fixture.retention.record?.totalSessionsCount == 1)
@@ -198,7 +198,7 @@ struct ResetWhileClosedTests {
         firstRelease.signal()
         await firstReturned.wait()
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == ["after"])
         #expect(fixture.retention.record?.totalSessionsCount == 1)
@@ -217,7 +217,7 @@ struct ResetWhileClosedTests {
             Self.onAnotherThread { fixture.recorder.record("during") }
         }
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let sent = fixture.transport.sentSignals
         #expect(sent.map(\.name) == ["after"])
@@ -259,7 +259,7 @@ struct ResetWhileClosedTests {
             }
         }
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let sent = fixture.transport.sentSignals
         #expect(sent.map(\.name) == ["after"])
@@ -302,7 +302,7 @@ struct ResetWhileClosedTests {
         }
         await resetDone.wait()
         recorder.record("after")
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         #expect(transport.sentSignalNames == ["before", "after"])
         #expect(storage.signalsOnDisk.isEmpty)
@@ -322,7 +322,7 @@ struct ResetWhileClosedTests {
             }
         }
         fixture.recorder.record("after")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == ["after"])
         #expect(fixture.retention.record?.totalSessionsCount == 1)

@@ -101,30 +101,25 @@ public final class SignalRecorder: Sendable {
     /// recalled: a transport that honours cancellation stops it.
     public func updateConsent(_ state: ConsentState) {
         requireNoReentry()
-        let erased: (happened: Bool, drain: Task<Void, Never>?, queued: Int) = lock.withLock { current in
-            current.consent = state
-            guard !state.permitsCollection else {
-                // A grant during a closing reset takes effect at its reopen.
-                guard current.gateOpen else { return (false, nil, 0) }
-                Self.openSessionIfNeeded(&current)
-                restoreQueueIfNeeded(&current)
-                return (false, nil, current.pending.count)
-            }
-            eraseCollected(&current)
-            return (true, Self.detachOwnedDrain(&current), 0)
-        }
-        guard erased.happened else {
-            logger.info("consent granted")
-            // A queue a killed process left has nobody else coming for it:
-            // the host may record nothing before it is suspended again.
-            if erased.queued > 0 {
-                startDrain(after: configuration.deliveryDelay(queued: erased.queued))
-            }
+        guard state.permitsCollection else {
+            erase { $0.consent = state }
+            logger.info("consent withheld state=\(state.rawValue, privacy: .public) queue purged")
             return
         }
-        erased.drain?.cancel()
-        awaitErasure()
-        logger.info("consent withheld state=\(state.rawValue, privacy: .public) queue purged")
+        let queued: Int = lock.withLock { current in
+            current.consent = state
+            // A grant during a closing reset takes effect at its reopen.
+            guard current.gateOpen else { return 0 }
+            Self.openSessionIfNeeded(&current)
+            restoreQueueIfNeeded(&current)
+            return current.pending.count
+        }
+        logger.info("consent granted")
+        // A queue a killed process left has nobody else coming for it: the
+        // host may record nothing before it is suspended again.
+        if queued > 0 {
+            startDrain(after: configuration.deliveryDelay(queued: queued))
+        }
     }
 
     /// Records a consumer signal. The configured prefix is applied here.
@@ -261,8 +256,8 @@ public final class SignalRecorder: Sendable {
         requireNoReentry()
         let (pass, preempted): (Task<Void, Never>?, Task<Void, Never>?) = lock.withLock { current in
             guard current.gateOpen, Self.secondsOwed(current.retryNotBefore) == 0 else { return (nil, nil) }
-            let preempted = decideDrain(&current, after: 0)
-            return (current.drain.owned?.task, preempted)
+            let preempted = scheduleDrain(&current, after: 0)
+            return (current.drain?.task, preempted)
         }
         preempted?.cancel()
         let finished = OneShot()
@@ -287,15 +282,7 @@ public final class SignalRecorder: Sendable {
     /// consent as it was.
     public func reset() {
         requireNoReentry()
-        let detached: Task<Void, Never>? = lock.withLock { current in
-            eraseCollected(&current)
-            // A reset leaves consent alone, so the gate stays open and the next
-            // batch needs a session the erased one cannot be mistaken for.
-            Self.openSessionIfNeeded(&current)
-            return Self.detachOwnedDrain(&current)
-        }
-        detached?.cancel()
-        awaitErasure()
+        erase()
         logger.info("reset ok")
     }
 
@@ -329,13 +316,7 @@ public final class SignalRecorder: Sendable {
     /// - Throws: What `body` throws, once collection has reopened.
     public func resetClosingCollection(during body: () throws -> Void) rethrows {
         requireNoReentry()
-        let detached: Task<Void, Never>? = lock.withLock { current in
-            current.closedForReset += 1
-            eraseCollected(&current)
-            return Self.detachOwnedDrain(&current)
-        }
-        detached?.cancel()
-        awaitErasure()
+        erase { $0.closedForReset += 1 }
         logger.info("reset ok collection=closed")
         defer {
             let reopened: Bool = lock.withLock { current in
@@ -376,60 +357,31 @@ public final class SignalRecorder: Sendable {
         lock.withLock { Self.secondsOwed($0.retryNotBefore) }
     }
 
-    /// Sends queued signals until the queue empties or a send fails. Internal
-    /// rather than public so tests can await a drain directly; `flush()` and
-    /// `flushAndWait()` are the consumer's doors.
+    /// Sends queued signals until the queue empties, a send fails, or the
+    /// drain loses the slot, then gives the slot back. Internal rather than
+    /// private so a test can stand in for a scheduled drain that arrives late.
     ///
-    /// - Parameter slot: The id a scheduled drain holds the slot under. A
-    ///   test that drives a drain directly passes nothing, unless it stands in
-    ///   for a scheduled one.
-    func drain(slot: Int? = nil) async {
-        let claim: Int? = lock.withLock { current in
-            guard current.drainClaim == nil else { return nil }
-            // A drain an erase detached still runs once promoted; the slot is
-            // what tells it the queue is no longer its to send.
-            if let slot, current.drain.owned?.id != slot { return nil }
-            current.lastClaimID &+= 1
-            current.drainClaim = current.lastClaimID
-            return current.lastClaimID
-        }
-        guard let claim else { return }
-        defer {
-            lock.withLock { current in
-                if current.drainClaim == claim { current.drainClaim = nil }
-            }
-        }
-        while await sendNextBatch(claim: claim) {}
+    /// - Parameter slot: The id the drain was scheduled under.
+    func drain(slot: Int) async {
+        while await sendNextBatch(slot: slot) {}
+        releaseDrainSlot(slot)
     }
 
     // MARK: Private
 
-    /// The one owned drain, and which stage it is at.
+    /// The one drain that may send, under the id it was scheduled with.
     ///
-    /// `waiting` is sleeping out its coalescing delay and can still be hurried;
-    /// `running` cannot. Cancelling a running drain would not stop it — an
-    /// unstructured task runs its body regardless — so a second task would send
-    /// the same batch again and walk straight through the backoff.
-    private enum DrainSlot {
-        case idle
-        case waiting(OwnedDrain)
-        case running(OwnedDrain)
-
-        var owned: OwnedDrain? {
-            switch self {
-            case .idle: nil
-            case let .waiting(owned), let .running(owned): owned
-            }
-        }
-    }
-
-    /// The task in the slot, under the identifier it was minted with. A task
-    /// names itself when it gives the slot back, because a cancelled or
-    /// superseded one reaching that point would otherwise evict the drain that
-    /// replaced it.
-    private struct OwnedDrain {
+    /// Holding the slot is the whole of a drain's authority: it claims, sends,
+    /// and applies a verdict only while its id is the one in the slot. An erase
+    /// empties the slot in the section that drops the queue, so a drain whose
+    /// cancelled send has not yet unwound can touch nothing that came after.
+    private struct Drain {
         let id: Int
         let task: Task<Void, Never>
+        /// False while it sleeps out its delay, when a hurried drain may take
+        /// its place. Cancelling a running one would not stop it, so a second
+        /// would send the same batch again and walk through the backoff.
+        var isRunning: Bool
     }
 
     private struct State {
@@ -439,19 +391,15 @@ public final class SignalRecorder: Sendable {
         var retention: RetentionRecord?
         var retentionLoaded = false
         var queueRestored = false
-        /// The drain allowed to claim batches, by the token it claimed with.
-        /// A token rather than a flag, so an erase can take the claim from a
-        /// drain whose cancelled send has not yet unwound without that drain's
-        /// eventual release taking it from the one that replaced it.
-        var drainClaim: Int?
-        var lastClaimID = 0
-        /// At most one drain is owned at a time, and the slot says which of
-        /// the three states it is in rather than leaving that to be inferred
-        /// from a pair of flags and an optional.
-        var drain: DrainSlot = .idle
-        /// The last identifier handed to a drain. Monotonic, so an identifier
-        /// a task holds is never the one a later task was given.
+        var drain: Drain?
+        /// The last id handed to a drain. Monotonic, so an id a task holds is
+        /// never the one a later task was given.
         var lastDrainID = 0
+        /// How many signals at the front of `pending` the drain has handed to
+        /// the transport. A count, because two signals recorded alike are
+        /// equal: removing what was sent by value could take the signal that
+        /// replaced it. An overflow during the send lowers it.
+        var inFlight = 0
         var consecutiveFailures = 0
         /// When the next attempt is owed, after a failure. Tracked apart from
         /// the coalescing delay because the two answer different questions: a
@@ -469,6 +417,14 @@ public final class SignalRecorder: Sendable {
         /// from one that inherits a dead process's open session.
         var openedSessionAt: Date?
 
+        /// How many `resetClosingCollection(during:)` callbacks are running.
+        /// The gate is shut while any is, whatever consent says.
+        var closedForReset = 0
+        /// Signals dropped since the queue last had room, and zero while it
+        /// has room. What logs the overflow once on the way in and once on
+        /// the way out, rather than on every record in between.
+        var droppedInOverflow = 0
+
         /// Whether anything may be collected, queued, or sent now.
         var gateOpen: Bool {
             consent.permitsCollection && closedForReset == 0
@@ -480,58 +436,40 @@ public final class SignalRecorder: Sendable {
             guard let openedSessionAt else { return false }
             return retention?.openSessionStartedAt == openedSessionAt
         }
-        /// How many erases this recorder has performed. A batch carries the
-        /// value it was claimed under, so work in flight across an erase can be
-        /// told from work that belongs to the queue that exists now.
-        var eraseGeneration = 0
-        /// How many `resetClosingCollection(during:)` callbacks are running.
-        /// The gate is shut while any is, whatever consent says.
-        var closedForReset = 0
-        /// How many signals have ever been dropped from the front of the queue.
-        /// A batch carries the value it was claimed under, which is the only
-        /// way to know how much of what it sent the queue still holds: two
-        /// signals recorded alike are equal, so a value match cannot tell a
-        /// sent signal from the one that replaced it.
-        var evictedFromFront = 0
-        /// Signals dropped since the queue last had room, and zero while it
-        /// has room. What logs the overflow once on the way in and once on
-        /// the way out, rather than on every record in between.
-        var droppedInOverflow = 0
 
-        /// Drops everything collected under a grant. Both callers — a decline
-        /// and a data reset — mean the same thing by it, and had drifted: only
-        /// `reset` zeroed the failure count. It is zeroed for both now, because
-        /// a backoff is a property of a queue that no longer exists, and a
-        /// later grant should not inherit a stale one.
+        /// Whether the drain scheduled as `slot` may still claim, send, and
+        /// apply what came of it.
+        func drainHolds(_ slot: Int) -> Bool {
+            gateOpen && drain?.id == slot
+        }
+
+        /// Drops the oldest signals past `limit`, and returns how many.
+        mutating func evictOldest(past limit: Int) -> Int {
+            let overflow = pending.count - limit
+            guard overflow > 0 else { return 0 }
+            pending.removeFirst(overflow)
+            inFlight = max(0, inFlight - overflow)
+            return overflow
+        }
+
+        /// Drops everything collected under a grant, and returns the drain it
+        /// took the slot from. Starting over from an empty state, rather than
+        /// clearing field by field, erases a field added later by default; the
+        /// ones carried across are the ones an erase must not move.
         ///
         /// `queueRestored` is left true rather than cleared: after the purge
         /// that follows, nothing on disk is ours, and re-reading would let a
         /// later grant resurrect declined-era signals from a file whose
         /// deletion failed, which a decline is supposed to have ended.
-        ///
-        /// The session and the environment go too: both were read under the
-        /// grant being erased, and a regrant that reused the session would join
-        /// what follows it to what preceded it.
-        ///
-        /// The claim goes because everything it could send is gone: the batch
-        /// in flight belongs to the erased generation, its verdict is
-        /// discarded, and `nextBatch` refuses the old token from here on, so
-        /// the drain after this one cannot find itself locked out until the
-        /// cancelled send unwinds. The drain the erase detaches cannot claim
-        /// again: a scheduled drain claims only while the slot holds it.
-        mutating func eraseCollected() {
-            pending = []
-            retention = nil
-            retentionLoaded = false
-            queueRestored = true
-            consecutiveFailures = 0
-            retryNotBefore = nil
-            openedSessionAt = nil
-            sessionID = ""
-            environment = nil
-            drainClaim = nil
-            droppedInOverflow = 0
-            eraseGeneration &+= 1
+        mutating func eraseCollected() -> Task<Void, Never>? {
+            let detached = drain?.task
+            var erased = State()
+            erased.consent = consent
+            erased.closedForReset = closedForReset
+            erased.lastDrainID = lastDrainID
+            erased.queueRestored = true
+            self = erased
+            return detached
         }
     }
 
@@ -552,12 +490,6 @@ public final class SignalRecorder: Sendable {
     /// the entry point instead.
     private func requireNoReentry() {
         lock.precondition(.notOwner)
-    }
-
-    /// Whether a batch claimed at `generation` may still be acted on. Consent
-    /// alone is not the question: `reset()` erases without moving the answer.
-    private func permitsCollection(at generation: Int) -> Bool {
-        lock.withLock { $0.gateOpen && $0.eraseGeneration == generation }
     }
 
     /// Mints a session identifier where consent permits and none is open. It
@@ -647,14 +579,9 @@ public final class SignalRecorder: Sendable {
                     recordedAt: recordedAt
                 )
             )
-            var overflowBegan = false
-            if current.pending.count > configuration.queueLimit {
-                let overflow = current.pending.count - configuration.queueLimit
-                current.pending.removeFirst(overflow)
-                current.evictedFromFront &+= overflow
-                overflowBegan = current.droppedInOverflow == 0
-                current.droppedInOverflow &+= overflow
-            }
+            let overflow = current.evictOldest(past: configuration.queueLimit)
+            let overflowBegan = overflow > 0 && current.droppedInOverflow == 0
+            current.droppedInOverflow += overflow
             // Submitted under the same lock that produced it, which is what
             // makes the order writes land in the order the mutations committed.
             // The encode and the atomic write happen on the writer's serial
@@ -685,39 +612,27 @@ public final class SignalRecorder: Sendable {
 
     /// One transmission attempt. Returns whether another batch should follow
     /// immediately, so `drain` stays a loop over a single decision.
-    private func sendNextBatch(claim: Int) async -> Bool {
-        guard let claimed = nextBatch(claim: claim) else { return false }
+    private func sendNextBatch(slot: Int) async -> Bool {
+        guard let batch = nextBatch(slot: slot) else { return false }
         // Last gate before the bytes leave. It narrows the window rather than
         // closing it: nothing in here can recall a request already handed to
         // the transport, so what it buys is that the answer is re-read at the
         // instant of handoff. A decline after that purges the queue behind it,
         // and nothing further follows.
-        guard permitsCollection(at: claimed.generation) else { return false }
-        let outcome = await transport.send(claimed.batch)
-        return apply(
-            outcome,
-            sent: claimed.batch.signals,
-            generation: claimed.generation,
-            evicted: claimed.evicted
-        )
+        guard lock.withLock({ $0.drainHolds(slot) }) else { return false }
+        let outcome = await transport.send(batch)
+        return apply(outcome, count: batch.signals.count, slot: slot)
     }
 
-    /// Claims the front of the queue, with the erase generation and the
-    /// eviction count it was claimed under, so a verdict on it can be told from
-    /// a verdict on the queue that replaced it and from one on a queue an
-    /// overflow has since shortened.
+    /// Claims the front of the queue for the drain holding `slot`.
     ///
     /// The identifier is resolved in here rather than by the caller: outside
     /// the lock, a decline landing between the consent check and the read would
     /// let the host mint one while the answer is withheld.
-    ///
-    /// A drain whose claim an erase took claims nothing more. Without that,
-    /// one that got past its last verdict before the erase would come back
-    /// for the new queue's front alongside the drain that now owns it, and
-    /// the same batch would go out twice.
-    private func nextBatch(claim: Int) -> (batch: SignalBatch, generation: Int, evicted: Int)? {
-        lock.withLock { current -> (batch: SignalBatch, generation: Int, evicted: Int)? in
-            guard current.gateOpen, current.drainClaim == claim else { return nil }
+    private func nextBatch(slot: Int) -> SignalBatch? {
+        lock.withLock { current -> SignalBatch? in
+            guard current.drainHolds(slot) else { return nil }
+            current.drain?.isRunning = true
             restoreQueueIfNeeded(&current)
             guard !current.pending.isEmpty else { return nil }
             guard let clientUser = clientUserProvider() else {
@@ -727,23 +642,20 @@ public final class SignalRecorder: Sendable {
                 // Owed like any other failure, or a flush would ask the host
                 // for an identifier it has already said it does not have, as
                 // often as the consumer flushes.
-                current.consecutiveFailures += 1
-                Self.oweRetry(&current, after: retryDelay(current.consecutiveFailures))
+                oweRetry(&current)
                 logger.error("drain halt reason=no-client-user")
                 return nil
             }
-            let batch = SignalBatch(
-                signals: Array(current.pending.prefix(configuration.batchSize)),
-                clientUser: clientUser
-            )
-            return (batch, current.eraseGeneration, current.evictedFromFront)
+            let signals = Array(current.pending.prefix(configuration.batchSize))
+            current.inFlight = signals.count
+            return SignalBatch(signals: signals, clientUser: clientUser)
         }
     }
 
     /// Applies a transport verdict to the queue. Delivered and permanently
     /// rejected batches both leave it: a batch the server will keep refusing is
     /// not worth a retry slot forever.
-    private func apply(_ outcome: TransportOutcome, sent: [Signal], generation: Int, evicted: Int) -> Bool {
+    private func apply(_ outcome: TransportOutcome, count: Int, slot: Int) -> Bool {
         // Submitted under the same lock that mutated the queue, matching
         // `enqueue`: persisting after releasing the lock let a concurrent
         // enqueue's own in-lock persist land first, then get clobbered by
@@ -751,18 +663,13 @@ public final class SignalRecorder: Sendable {
         // dropping the newly enqueued signal from durable storage.
         let applied: (keepDraining: Bool, overflowDropped: Int)? = lock.withLock { current in
             // A verdict on a batch an erase has since dropped applies to
-            // nothing: the queue it indexed no longer exists, and its removal
-            // would take the front off one recorded under a later grant.
-            guard current.gateOpen, current.eraseGeneration == generation else { return nil }
+            // nothing: its removal would take the front off a queue recorded
+            // after the erase.
+            guard current.drainHolds(slot) else { return nil }
             switch outcome {
             case .delivered, .permanent:
-                // An overflow eviction during the send already dropped part of
-                // what was sent, and the rest is still at the front. Counting
-                // is what tells those apart: signals recorded alike are equal,
-                // so matching the queue against the batch by value would take
-                // the signal that replaced one it removes.
-                let evictedSinceClaim = current.evictedFromFront &- evicted
-                current.pending.removeFirst(max(0, sent.count - evictedSinceClaim))
+                current.pending.removeFirst(current.inFlight)
+                current.inFlight = 0
                 current.consecutiveFailures = 0
                 current.retryNotBefore = nil
                 writer.persist(current.pending)
@@ -773,54 +680,56 @@ public final class SignalRecorder: Sendable {
                 }
                 return (!current.pending.isEmpty, overflowDropped)
             case .retryable:
-                current.consecutiveFailures += 1
-                Self.oweRetry(&current, after: retryDelay(current.consecutiveFailures))
+                current.inFlight = 0
+                oweRetry(&current)
                 return (false, 0)
             }
         }
         guard let applied else {
-            logger.info("send outcome discarded count=\(sent.count) reason=erased")
+            logger.info("send outcome discarded count=\(count) reason=erased")
             return false
         }
         if applied.overflowDropped > 0 {
             logger.info("queue overflow ended dropped=\(applied.overflowDropped)")
         }
-        let keepDraining = applied.keepDraining
         switch outcome {
         case .delivered:
-            logger.info("send ok count=\(sent.count)")
+            logger.info("send ok count=\(count)")
         case let .permanent(reason):
-            logger.error("send dropped count=\(sent.count) reason=\(reason, privacy: .public)")
+            logger.error("send dropped count=\(count) reason=\(reason, privacy: .public)")
         case let .retryable(reason):
-            logger.info("send retry count=\(sent.count) reason=\(reason, privacy: .public)")
+            logger.info("send retry count=\(count) reason=\(reason, privacy: .public)")
         }
-        return keepDraining
+        return applied.keepDraining
     }
 
-    /// Drops everything collected under the grant, in memory and on disk, in
-    /// one lock section.
+    /// Makes `change`, drops everything collected under the grant, in memory
+    /// and on disk, and returns once the delete has landed.
     ///
-    /// The durable half cannot be left until after the release. A `record`
-    /// landing in between — a reset keeps consent granted, so nothing stops one
-    /// — persists its queue and saves its counters under the new generation,
-    /// and this older purge and clear then delete them. Submitting the purge
+    /// The change, the drop, and the submitted purge share one lock section. A
+    /// `record` landing between them — a reset keeps consent granted, so
+    /// nothing stops one — would persist its queue and save its counters, and
+    /// this older purge and clear would then delete them. Submitting the purge
     /// here orders it first: the writer keeps it pending under any snapshot
-    /// submitted after it and runs it before the newest snapshot, and the
-    /// store keeps only the newest write.
-    private func eraseCollected(_ state: inout State) {
-        state.eraseCollected()
-        writer.purge()
-        retentionStore.clear()
-    }
-
-    /// The one part of an erase that cannot happen under the lock. The delete
-    /// has to land before the caller returns: a recorder torn down in the same
-    /// breath as a decline would otherwise leave the file behind. Waits until
-    /// every write submitted before it, the purge included, has reached the
-    /// store. A write submitted after it — a record on another thread, after
-    /// a reset that leaves the gate open — is not promised by the return, and
-    /// lengthens the wait by at most one store call.
-    private func awaitErasure() {
+    /// submitted after it. Emptying the slot in the same section lets that
+    /// record schedule a drain of its own.
+    ///
+    /// The cancel stays outside, because it would run a cancellation handler
+    /// on this thread with the lock held. So does the wait, which is what
+    /// keeps a recorder torn down in the same breath as a decline from
+    /// leaving the file behind.
+    private func erase(_ change: @Sendable (inout State) -> Void = { _ in }) {
+        let detached: Task<Void, Never>? = lock.withLock { current in
+            change(&current)
+            let detached = current.eraseCollected()
+            writer.purge()
+            retentionStore.clear()
+            // A reset leaves consent alone, so the gate may still be open and
+            // the next batch needs a session of its own.
+            Self.openSessionIfNeeded(&current)
+            return detached
+        }
+        detached?.cancel()
         writer.waitForPendingWrites()
     }
 
@@ -833,12 +742,10 @@ public final class SignalRecorder: Sendable {
         guard !state.queueRestored else { return }
         state.queueRestored = true
         state.pending.insert(contentsOf: queueStorage.load(), at: 0)
-        guard state.pending.count > configuration.queueLimit else { return }
         // Oldest-first, matching enqueue's eviction: a queue file written under
         // a higher limit must not transmit past the cap now in force.
-        let overflow = state.pending.count - configuration.queueLimit
-        state.pending.removeFirst(overflow)
-        state.evictedFromFront &+= overflow
+        let overflow = state.evictOldest(past: configuration.queueLimit)
+        guard overflow > 0 else { return }
         logger.error("restore overflow dropped=\(overflow)")
         writer.persist(state.pending)
     }
@@ -870,41 +777,41 @@ public final class SignalRecorder: Sendable {
     /// The cancel reaches only a waiting task, which has claimed no batch, so
     /// it loses nothing. A send in flight is cancelled only by an erase.
     private func startDrain(after delay: TimeInterval) {
-        lock.withLock { decideDrain(&$0, after: delay) }?.cancel()
+        lock.withLock { scheduleDrain(&$0, after: delay) }?.cancel()
     }
 
     /// `startDrain`'s decision, for a caller already inside the lock. Returns
     /// the waiting task it pre-empted, to be cancelled outside the lock.
     ///
-    /// The task is created inside the claim, so the slot never holds a
-    /// half-state and there is no late "still ours?" assignment to guard.
-    private func decideDrain(_ current: inout State, after delay: TimeInterval) -> Task<Void, Never>? {
+    /// The task is utility, matching the writer queue, rather than inherited:
+    /// most records come from the main actor, and a drain at its priority would
+    /// put the encode and the request in contention with the host's UI.
+    private func scheduleDrain(_ current: inout State, after delay: TimeInterval) -> Task<Void, Never>? {
         guard current.gateOpen else { return nil }
         let due = max(delay, Self.secondsOwed(current.retryNotBefore))
-        switch current.drain {
-        case .running:
-            return nil
-        case let .waiting(existing):
-            guard due == 0 else { return nil }
-            current.drain = .running(makeOwnedDrain(&current, after: 0))
-            return existing.task
-        case .idle:
-            let owned = makeOwnedDrain(&current, after: due)
-            current.drain = due > 0 ? .waiting(owned) : .running(owned)
-            return nil
+        let waiting = current.drain
+        if let waiting, waiting.isRunning || due > 0 { return nil }
+        current.lastDrainID += 1
+        let id = current.lastDrainID
+        let task = Task(priority: .utility) { [weak self] in
+            // Cancelled in its sleep, it has lost the slot already.
+            if due > 0, await (try? Task.sleep(for: .seconds(due))) == nil { return }
+            await self?.drain(slot: id)
         }
+        current.drain = Drain(id: id, task: task, isRunning: due == 0)
+        return waiting?.task
     }
 
-    /// The jittered draw a run of failures owes, so installs that failed
-    /// together do not retry together.
-    private func retryDelay(_ consecutiveFailures: Int) -> TimeInterval {
+    /// Records what the next attempt owes the endpoint after a failure: a
+    /// jittered draw, so installs that failed together do not retry together.
+    /// Call from inside the lock.
+    private func oweRetry(_ state: inout State) {
+        state.consecutiveFailures += 1
         var generator = SystemRandomNumberGenerator()
-        return configuration.backoffInterval(consecutiveFailures: consecutiveFailures, using: &generator)
-    }
-
-    /// Records what the next attempt owes the endpoint. Call from inside the
-    /// lock.
-    private static func oweRetry(_ state: inout State, after interval: TimeInterval) {
+        let interval = configuration.backoffInterval(
+            consecutiveFailures: state.consecutiveFailures,
+            using: &generator
+        )
         state.retryNotBefore = ContinuousClock.now.advanced(by: .seconds(interval))
     }
 
@@ -912,51 +819,7 @@ public final class SignalRecorder: Sendable {
     /// set — so the caller can take the later of it and its own delay.
     private static func secondsOwed(_ deadline: ContinuousClock.Instant?) -> TimeInterval {
         guard let deadline else { return 0 }
-        let remaining = ContinuousClock.now.duration(to: deadline).components
-        return max(0, Double(remaining.seconds) + Double(remaining.attoseconds) * 1e-18)
-    }
-
-    /// Mints the identifier and the task together, so a task always knows the
-    /// name the slot holds it under. Call from inside the lock.
-    private func makeOwnedDrain(_ state: inout State, after delay: TimeInterval) -> OwnedDrain {
-        state.lastDrainID &+= 1
-        let id = state.lastDrainID
-        return OwnedDrain(id: id, task: makeDrainTask(id: id, after: delay))
-    }
-
-    /// Utility, matching the writer queue, rather than inherited: most records
-    /// come from the main actor, and a drain at its priority would put the
-    /// encode and the request in contention with the host's UI.
-    private func makeDrainTask(id: Int, after delay: TimeInterval) -> Task<Void, Never> {
-        Task(priority: .utility) { [weak self] in
-            if delay > 0 {
-                do {
-                    try await Task.sleep(for: .seconds(delay))
-                } catch {
-                    // Pre-empted or torn down. The canceller already took the
-                    // slot, so releasing it here would evict the live drain
-                    // that replaced this one.
-                    return
-                }
-                guard self?.promoteWaitingDrain(id: id) == true else { return }
-            }
-            guard !Task.isCancelled, let self else { return }
-            await drain(slot: id)
-            releaseDrainSlot(id: id)
-        }
-    }
-
-    /// The delay is served; from here the task cannot be hurried, only awaited.
-    ///
-    /// False when the slot moved on while this one slept. Draining anyway would
-    /// take the claim from the live drain and hold it for a whole
-    /// transmission, so the replacement wakes to find a queue it cannot claim.
-    private func promoteWaitingDrain(id: Int) -> Bool {
-        lock.withLock { current in
-            guard case let .waiting(owned) = current.drain, owned.id == id else { return false }
-            current.drain = .running(owned)
-            return true
-        }
+        return max(0, ContinuousClock.now.duration(to: deadline) / .seconds(1))
     }
 
     /// Gives the slot back and decides the next drain in the same lock section.
@@ -964,36 +827,17 @@ public final class SignalRecorder: Sendable {
     /// Both halves have to happen here. A record that landed while this drain
     /// was running found the slot taken and scheduled nothing, so anything
     /// still queued now has nobody coming for it: deciding after the release
-    /// would leave the same gap one lock section wide. And only the task the
-    /// slot still holds may free it — a cancelled or superseded one would
-    /// evict the drain that replaced it.
-    private func releaseDrainSlot(id: Int) {
+    /// would leave the same gap one lock section wide. And only the drain that
+    /// holds the slot may free it — a cancelled or superseded one would evict
+    /// the drain that replaced it.
+    private func releaseDrainSlot(_ slot: Int) {
         lock.withLock { current in
-            guard current.drain.owned?.id == id else { return }
-            current.drain = .idle
+            guard current.drainHolds(slot) else { return }
+            current.drain = nil
             guard !current.pending.isEmpty else { return }
-            // The steady interval, or the later retry a failure owes: its
-            // jittered draw, which recomputing a backoff here would replace
-            // with the ceiling every install shares.
-            _ = decideDrain(&current, after: configuration.transmitInterval)
+            // The steady interval, or the later retry a failure owes.
+            _ = scheduleDrain(&current, after: configuration.transmitInterval)
         }
-    }
-
-    /// Gives the slot up and hands the task back to be cancelled outside the
-    /// lock. Call from inside the erase that supersedes it.
-    ///
-    /// Both halves of that matter. Releasing the slot in the same section as
-    /// the erase is what lets a record landing immediately after schedule a
-    /// drain of its own: a slot still held across that seam takes the record's
-    /// schedule — `startDrain` stands down for a drain already owned — and the
-    /// cancel that follows then takes the drain it stood down for, leaving a
-    /// signal queued with nothing coming for it. And the cancel stays outside,
-    /// because cancelling under the lock would run a cancellation handler on
-    /// this thread with the lock held.
-    private static func detachOwnedDrain(_ state: inout State) -> Task<Void, Never>? {
-        let owned = state.drain.owned
-        state.drain = .idle
-        return owned?.task
     }
 }
 
