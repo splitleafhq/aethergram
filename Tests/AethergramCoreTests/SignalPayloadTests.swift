@@ -476,6 +476,47 @@ struct SignalPayloadTests {
         #expect(snapshot.parameters[PayloadKey.runContextLanguage] == "en")
     }
 
+    /// A process can outlive a flight. Both instants are the same one, just
+    /// after midnight on Monday in New York and still Sunday in Los Angeles.
+    /// The process's default zone stands in for the device's: a change to
+    /// either replaces the calendar `Calendar.current` answers with. No other
+    /// test may read that calendar, which this moves for the whole process.
+    @Test("A recorder given no calendar follows a change of time zone")
+    func defaultCalendarFollowsTheTimeZone() async throws {
+        let directory = try #require(TestTempDirectory.url)
+        let original = NSTimeZone.default
+        defer { NSTimeZone.default = original }
+        let transport = SpyTransport()
+        let retention = SpyRetentionStore()
+        let instant = try testDate(year: 2026, month: 12, day: 21, hour: 5)
+        NSTimeZone.default = try #require(TimeZone(identifier: "America/New_York"))
+        let recorder = SignalRecorder(
+            configuration: testConfiguration(transmitInterval: 3600),
+            transport: transport,
+            queueStorage: RecordingQueueStorage(directory: directory),
+            retentionStore: retention,
+            clientUserProvider: { "client-user" },
+            environmentProvider: { [:] },
+            now: fixedClock(at: instant)
+        )
+        recorder.updateConsent(.granted)
+
+        for zone in ["America/New_York", "America/Los_Angeles", "America/New_York"] {
+            NSTimeZone.default = try #require(TimeZone(identifier: zone))
+            recorder.beginSession()
+            recorder.record("alpha")
+            recorder.endSession()
+        }
+        await recorder.flushAndWait()
+
+        let sent = transport.sentSignals.map(\.parameters)
+        #expect(sent.map { $0[PayloadKey.calendarHourOfDay] } == ["0", "21", "0"])
+        #expect(sent.map { $0[PayloadKey.calendarDayOfWeek] } == ["1", "7", "1"])
+        #expect(sent.map { $0[PayloadKey.calendarIsWeekend] } == ["false", "true", "false"])
+        #expect(retention.saved.last?.firstSessionDay == "2026-12-21")
+        #expect(retention.saved.last?.distinctDaysUsed == ["2026-12-21", "2026-12-20"])
+    }
+
     @Test("Calendar parameters are the only clock-derived fields")
     func calendarParametersCoverHourDayAndWeekendOnly() throws {
         let saturday = try testDate(year: 2026, month: 1, day: 3, hour: 15)

@@ -53,7 +53,8 @@ public final class SignalRecorder: Sendable {
     ///     Called under the lock on whichever thread made that record, with
     ///     the same constraints as `clientUserProvider`.
     ///   - calendar: The calendar day-keyed counters and the hour-of-day field
-    ///     are computed in.
+    ///     are computed in. The default follows the device when its time zone
+    ///     or calendar changes; any other stays as it was given.
     ///   - now: The clock stamped on every signal and session boundary. A
     ///     retry deadline does not read it: that is measured on a monotonic
     ///     clock, so a wall-clock change cannot move it.
@@ -64,7 +65,7 @@ public final class SignalRecorder: Sendable {
         retentionStore: any RetentionStore,
         clientUserProvider: @escaping @Sendable () -> String?,
         environmentProvider: @escaping @Sendable () -> [String: String] = { EnvironmentSnapshot.current().parameters },
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.configuration = configuration
@@ -483,6 +484,13 @@ public final class SignalRecorder: Sendable {
     private let calendar: Calendar
     private let now: @Sendable () -> Date
     private let logger: Logger
+
+    /// The device's calendar as it stands, where that is the one asked for. An
+    /// autoupdating one can move between two reads, so a signal computes all
+    /// its fields from one of these: its hour and its day name the same clock.
+    private var calendarNow: Calendar {
+        calendar == .autoupdatingCurrent ? .current : calendar
+    }
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     /// The first line of every public entry point. A host seam called under
@@ -508,7 +516,8 @@ public final class SignalRecorder: Sendable {
     @discardableResult
     private func openCountedSession(_ current: inout State) -> Bool {
         let started = now()
-        loadRetentionIfNeeded(&current, at: started)
+        let calendar = calendarNow
+        loadRetentionIfNeeded(&current, at: started, calendar: calendar)
         // A session this instance already opened stays open. Two calls land
         // in one activation whenever consent is adopted from another device
         // — the host grants on that arrival, before the cycle's own session
@@ -541,7 +550,8 @@ public final class SignalRecorder: Sendable {
             guard current.gateOpen else { return nil }
             restoreQueueIfNeeded(&current)
             let recordedAt = now()
-            loadRetentionIfNeeded(&current, at: recordedAt)
+            let calendar = calendarNow
+            loadRetentionIfNeeded(&current, at: recordedAt, calendar: calendar)
 
             if current.environment == nil { current.environment = environmentProvider() }
             var merged = current.environment ?? [:]
@@ -779,7 +789,7 @@ public final class SignalRecorder: Sendable {
     /// signal: a record from before 0.3.2 holds the device's own numbering,
     /// and reading it back costs calendar work per day. The converted record
     /// is what the next save persists.
-    private func loadRetentionIfNeeded(_ state: inout State, at date: Date) {
+    private func loadRetentionIfNeeded(_ state: inout State, at date: Date, calendar: Calendar) {
         guard !state.retentionLoaded else { return }
         state.retentionLoaded = true
         state.retention = retentionStore.load().map {

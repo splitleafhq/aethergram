@@ -5,11 +5,13 @@ What each release changed that a host can see. What a version number promises is
 
 ## 3.0.0 — 2026-12-23
 
-Two changes to the API list. The payload is unchanged, `sdk.version` aside.
+Two changes to the API list. The payload keeps its keys and their forms.
 
 - `SignalQueueStorage.load()` throws, and `FileSignalQueueStorage.load()` does when its file, or the
   directory around it, cannot be read. A conformance whose `load()` does not throw still compiles;
-  code that calls `load()` itself needs a `try`.
+  code that calls `load()` itself needs a `try`. A conformance that wraps another has to pass the
+  failure on: the recorder is now what holds writes back from a queue it could not read, and an empty
+  queue returned in its place is written over.
 - `EnvironmentSnapshot.current()` loses its `fileManager:` parameter, which 2.1.1 stopped reading.
 - A queue that could not be read is sent by the process that finds it readable again. It was kept
   ahead of every later write but left for the next process to send, because the store found it
@@ -17,21 +19,26 @@ Two changes to the API list. The payload is unchanged, `sdk.version` aside.
 - What such a queue held is now held to `queueLimit` with the rest of the queue, whichever
   conformance the recorder is given. The recorder used to hand its limit to a
   `FileSignalQueueStorage` alone, and one behind another conformance kept 1,000.
+- The hour, weekday, and day counts follow the device when its time zone or calendar changes. A
+  recorder given no `calendar:` kept the one the process started with, so a process that outlived a
+  flight reported the old hour, and could count the wrong day. A calendar passed in stays as given.
 - `flush()`, `reset()`, `resetClosingCollection(during:)`, and a decline no longer wait at the
   priority of the queue writer. They waited on a semaphore, which cannot raise the thread it waits
   for, so a flush on the main thread was held behind whatever else the device was running. They now
   wait on the writer's own queue, which the system raises to the caller's priority. With 100 signals
-  queued and 36 busy threads on an 18-core Mac, the median flush went from 252-312 ms to 3 ms; on an
-  idle one it is unchanged at under 4 ms.
+  queued and 36 busy threads on an 18-core Mac, the median flush went from about 260 ms to 3 ms; on
+  an idle one it is unchanged at under 4 ms.
 - `flushAndWait()` no longer joins a pass that has already decided to stop. A signal recorded in the
   instant between that decision and the pass giving way was left for the next interval, and the flush
   returned without a send.
-- The README says that delivery is at least once, which it always was.
+- The README says when a signal can arrive twice, and when it never arrives.
 
 ### Tooling
 
 - `Scripts/check-api-breaks.sh` compares a commit already tagged for its release with the release
   before it. It compared the release with itself, so a break in one passed.
+- `Scripts/run-checks.sh` refuses an adapter that names a file or defaults API. Nothing an adapter
+  wrote to disk would be reached by an erase.
 - The version gates refuse a leading zero, and read a heading with a tab after the hashes as the top
   one instead of skipping it.
 
