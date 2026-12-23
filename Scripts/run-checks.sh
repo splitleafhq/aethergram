@@ -844,20 +844,21 @@ tests_run() { printf '%s\n' "$1" | sed -n 's/.*Test run with \([0-9][0-9]*\) tes
 ROOT_TESTS_FLOOR=224
 root_ran_enough() { [ "$1" -eq 0 ] && [ "$(tests_run "$2")" -ge "$ROOT_TESTS_FLOOR" ] 2>/dev/null; }
 
-SPLIT_RUN="Test run with 66 tests in 7 suites passed after 0.160 seconds.
-Test run with 158 tests in 13 suites passed after 4.963 seconds."
+summary() { printf 'Test run with %s in 7 suites passed after 0.160 seconds.' "$1"; }
 it "a run that reports each test product separately counts every product's tests"
-if [ "$(tests_run "$SPLIT_RUN")" = 224 ] && root_ran_enough 0 "$SPLIT_RUN"; then
+SPLIT_RUN="$(summary "1 test")
+$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"
+if root_ran_enough 0 "$SPLIT_RUN"; then
     pass
 else
-    fail "read $(tests_run "$SPLIT_RUN") tests from two summaries of 66 and 158"
+    fail "read $(tests_run "$SPLIT_RUN") tests from two summaries of 1 and $((ROOT_TESTS_FLOOR - 1))"
 fi
 
-it "a combined summary counts its tests once"
-if [ "$(tests_run "Test run with 224 tests in 20 suites passed after 7.414 seconds.")" = 224 ]; then
-    pass
+it "a run one test short of the floor is refused"
+if root_ran_enough 0 "$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"; then
+    fail "a run of $((ROOT_TESTS_FLOOR - 1)) tests passed a floor of $ROOT_TESTS_FLOOR"
 else
-    fail "did not read 224 tests from one summary of 224"
+    pass
 fi
 
 it "a run that prints no summary counts no tests and fails the floor"
