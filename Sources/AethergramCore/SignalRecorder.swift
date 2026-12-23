@@ -34,9 +34,8 @@ public final class SignalRecorder: Sendable {
     ///     task at utility priority and never under its lock, so a send may
     ///     suspend for as long as the network takes.
     ///   - queueStorage: The durable queue. `load()` is called under the lock,
-    ///     at most once per recorder; `persist` and `purge` run on the
-    ///     recorder's serial writer queue. None may call back into the
-    ///     recorder.
+    ///     until one returns; `persist` and `purge` run on the recorder's
+    ///     serial writer queue. None may call back into the recorder.
     ///   - retentionStore: Where the session counters live. Every call is made
     ///     under the lock, and none may call back into the recorder.
     ///   - clientUserProvider: Resolves the consumer's analytics identifier.
@@ -72,9 +71,6 @@ public final class SignalRecorder: Sendable {
         self.transport = transport
         self.queueStorage = queueStorage
         writer = QueueWriter(storage: queueStorage, label: "\(configuration.logSubsystem).aethergram-queue-writer")
-        // What a late read carries is bounded by this recorder's limit, not
-        // the store's default, or a host queueing more loses the oldest.
-        (queueStorage as? FileSignalQueueStorage)?.adoptQueueLimit(configuration.queueLimit)
         self.retentionStore = retentionStore
         self.clientUserProvider = clientUserProvider
         self.environmentProvider = environmentProvider
@@ -387,7 +383,10 @@ public final class SignalRecorder: Sendable {
         var environment: [String: String]?
         var retention: RetentionRecord?
         var retentionLoaded = false
+        /// Whether the queue on disk has been read or erased. Until then
+        /// `pending` is not the whole queue, and nothing is written over it.
         var queueRestored = false
+        var restoreFailing = false
         var drain: Drain?
         /// The last id handed to a drain. Monotonic, so an id a task holds is
         /// never the one a later task was given.
@@ -579,14 +578,12 @@ public final class SignalRecorder: Sendable {
             let overflow = current.evictOldest(past: configuration.queueLimit)
             let overflowBegan = overflow > 0 && current.droppedInOverflow == 0
             current.droppedInOverflow += overflow
-            // Submitted under the same lock that produced it, which is what
-            // makes the order writes land in the order the mutations committed.
             // The encode and the atomic write happen on the writer's serial
             // queue, off this thread. Not every O(queue) cost goes with them:
             // the snapshot shares this array's storage, so the next append or
             // eviction while the writer still holds it copies the whole queue
             // here, under the lock.
-            writer.persist(current.pending)
+            persistQueue(current)
             return (current.pending.count, overflowBegan)
         }
         guard let enqueued else {
@@ -659,11 +656,6 @@ public final class SignalRecorder: Sendable {
     /// rejected batches both leave it: a batch the server will keep refusing is
     /// not worth a retry slot forever.
     private func apply(_ outcome: TransportOutcome, count: Int, slot: Int) -> Bool {
-        // Submitted under the same lock that mutated the queue, matching
-        // `enqueue`: persisting after releasing the lock let a concurrent
-        // enqueue's own in-lock persist land first, then get clobbered by
-        // this stale (already-drained) snapshot arriving after it, silently
-        // dropping the newly enqueued signal from durable storage.
         let overflowDropped: Int? = lock.withLock { current in
             // A verdict on a batch an erase has since dropped applies to
             // nothing: its removal would take the front off a queue recorded
@@ -675,7 +667,7 @@ public final class SignalRecorder: Sendable {
                 current.inFlight = 0
                 current.consecutiveFailures = 0
                 current.retryNotBefore = nil
-                writer.persist(current.pending)
+                persistQueue(current)
                 guard current.pending.count < configuration.queueLimit else { return 0 }
                 defer { current.droppedInOverflow = 0 }
                 return current.droppedInOverflow
@@ -737,20 +729,43 @@ public final class SignalRecorder: Sendable {
         writer.waitForPendingWrites()
     }
 
-    /// Reads the durable queue back at most once per recorder: an erase leaves
-    /// it read, so a regrant cannot restore what the erase was told to drop.
-    /// Signals persisted by a process the OS killed rejoin the front of the
-    /// pending set, ahead of anything this process has recorded, so order
-    /// survives the kill.
+    /// Reads the durable queue back, once: an erase leaves it read, so a
+    /// regrant cannot restore what the erase was told to drop. A load that
+    /// throws is asked again at the next grant, record, or claim. Signals
+    /// persisted by a process the OS killed go ahead of anything this process
+    /// has recorded, so order survives the kill, and behind a batch already
+    /// in flight, whose verdict removes it by its count from the front.
     private func restoreQueueIfNeeded(_ state: inout State) {
         guard !state.queueRestored else { return }
+        let restored: [Signal]
+        do {
+            restored = try queueStorage.load()
+        } catch {
+            // Once per stretch rather than on every record in it.
+            if !state.restoreFailing {
+                logger.error("queue read fail \(error.localizedDescription, privacy: .public)")
+            }
+            state.restoreFailing = true
+            return
+        }
         state.queueRestored = true
-        state.pending.insert(contentsOf: queueStorage.load(), at: 0)
+        let recordedBefore = !state.pending.isEmpty
+        state.pending.insert(contentsOf: restored, at: state.inFlight)
         // Oldest-first, matching enqueue's eviction: a queue file written under
         // a higher limit must not transmit past the cap now in force.
         let overflow = state.evictOldest(past: configuration.queueLimit)
-        guard overflow > 0 else { return }
-        logger.error("restore overflow dropped=\(overflow)")
+        if overflow > 0 { logger.error("restore overflow dropped=\(overflow)") }
+        if overflow > 0 || recordedBefore { persistQueue(state) }
+    }
+
+    /// Submits the whole queue to the writer, unless there is one on disk this
+    /// recorder has not read, which the write would replace.
+    ///
+    /// Call from inside the lock section that changed the queue. That makes
+    /// writes land in the order the changes did: a snapshot submitted after
+    /// the release could land behind a newer one and drop its signals.
+    private func persistQueue(_ state: State) {
+        guard state.queueRestored else { return }
         writer.persist(state.pending)
     }
 

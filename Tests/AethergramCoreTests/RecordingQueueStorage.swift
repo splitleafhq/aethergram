@@ -46,7 +46,7 @@ final class RecordingQueueStorage: SignalQueueStorage, @unchecked Sendable {
     /// rather than anything the recorder still holds in memory.
     var signalsOnDisk: [Signal] {
         settle?()
-        return FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).load()
+        return (try? FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).load()) ?? []
     }
 
     var persistCallCount: Int {
@@ -63,9 +63,9 @@ final class RecordingQueueStorage: SignalQueueStorage, @unchecked Sendable {
         lock.withLock { loadCalls }
     }
 
-    func load() -> [Signal] {
+    func load() throws -> [Signal] {
         lock.withLock { loadCalls += 1 }
-        return backing.load()
+        return try backing.load()
     }
 
     func persist(_ signals: [Signal]) {

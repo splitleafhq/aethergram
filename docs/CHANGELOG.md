@@ -3,10 +3,19 @@
 What each release changed that a host can see. What a version number promises is in
 [STABILITY.md](STABILITY.md); this file is the history that contract was applied to.
 
-## 2.1.2 — 2026-12-23
+## 3.0.0 — 2026-12-23
 
-No API or payload change, `sdk.version` aside.
+One change to the API list. The payload is unchanged, `sdk.version` aside.
 
+- `SignalQueueStorage.load()` throws, and `FileSignalQueueStorage.load()` does when its file, or the
+  directory around it, cannot be read. A conformance whose `load()` does not throw still compiles;
+  code that calls `load()` itself needs a `try`.
+- A queue that could not be read is sent by the process that finds it readable again. It was kept
+  ahead of every later write but left for the next process to send, because the store found it
+  readable and had no way to tell the recorder.
+- What such a queue held is now held to `queueLimit` with the rest of the queue, whichever
+  conformance the recorder is given. The recorder used to hand its limit to a
+  `FileSignalQueueStorage` alone, and one behind another conformance kept 1,000.
 - `flush()`, `reset()`, `resetClosingCollection(during:)`, and a decline no longer wait at the
   priority of the queue writer. They waited on a semaphore, which cannot raise the thread it waits
   for, so a flush on the main thread was held behind whatever else the device was running. They now

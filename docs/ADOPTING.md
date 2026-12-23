@@ -16,7 +16,7 @@ why the adapter carries a canonical-to-vendor wire-name table rather than renami
 ## Phase 1: add the package, emit nothing
 
 ```swift
-.package(url: "https://github.com/splitleafhq/aethergram", from: "2.1.2")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.0")
 ```
 
 Depend on a release tag, never on `main`. `from:` takes every release below the next major; pin
@@ -44,7 +44,8 @@ choose by who can erase it:
 
 Conform `SignalQueueStorage` yourself only if a file is wrong for you. `Signal`'s `Codable` form is
 not API, so a conformance that stores signals encoded must treat a decode failure as an empty
-queue, as `FileSignalQueueStorage` does.
+queue, as `FileSignalQueueStorage` does. Throw from `load()` only for a queue that may be there and
+cannot be read now: the recorder leaves it alone and asks again.
 
 **Where the retention counters live.** Conform `RetentionStore` over storage your existing data-reset
 path already clears. This is the point of the protocol: counters kept somewhere a reset cannot
@@ -75,7 +76,7 @@ recorder's lock held:
 | `clientUserProvider` | The drain's, a utility-priority task | Yes |
 | `environmentProvider` | Whichever thread makes the first permitted record after a grant | Yes |
 | `RetentionStore` | Whichever thread calls `record`, `beginSession`, `endSession`, `updateConsent`, `reset`, or `resetClosingCollection` | Yes |
-| `SignalQueueStorage.load()` | The thread that makes the recorder's first grant, and never after an erase: a decline, `reset()`, or `resetClosingCollection` marks the queue read | Yes |
+| `SignalQueueStorage.load()` | The thread that makes the recorder's first grant. One that throws is called again by the next grant, record, or send, on that thread. Never after one returns, or after an erase: a decline, `reset()`, or `resetClosingCollection` | Yes |
 | `SignalQueueStorage.persist` and `purge` | The recorder's serial writer queue | No; `flush()`, `flushAndWait()`, `reset()`, `resetClosingCollection`, and a decline wait on that queue |
 | `SignalTransport.send` | The drain's | No |
 
