@@ -3,6 +3,28 @@
 What each release changed that a host can see. What a version number promises is in
 [STABILITY.md](STABILITY.md); this file is the history that contract was applied to.
 
+## 2.1.2 — 2026-12-23
+
+No API or payload change, `sdk.version` aside.
+
+- `flush()`, `reset()`, `resetClosingCollection(during:)`, and a decline no longer wait at the
+  priority of the queue writer. They waited on a semaphore, which cannot raise the thread it waits
+  for, so a flush on the main thread was held behind whatever else the device was running. They now
+  wait on the writer's own queue, which the system raises to the caller's priority. With 100 signals
+  queued and 36 busy threads on an 18-core Mac, the median flush went from 252-312 ms to 3 ms; on an
+  idle one it is unchanged at under 4 ms.
+- `flushAndWait()` no longer joins a pass that has already decided to stop. A signal recorded in the
+  instant between that decision and the pass giving way was left for the next interval, and the flush
+  returned without a send.
+- The README says that delivery is at least once, which it always was.
+
+### Tooling
+
+- `Scripts/check-api-breaks.sh` compares a commit already tagged for its release with the release
+  before it. It compared the release with itself, so a break in one passed.
+- The version gates refuse a leading zero, and read a heading with a tab after the hashes as the top
+  one instead of skipping it.
+
 ## 2.1.1 — 2026-12-22
 
 No API change.

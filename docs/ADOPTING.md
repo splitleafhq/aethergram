@@ -16,7 +16,7 @@ why the adapter carries a canonical-to-vendor wire-name table rather than renami
 ## Phase 1: add the package, emit nothing
 
 ```swift
-.package(url: "https://github.com/splitleafhq/aethergram", from: "2.1.1")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "2.1.2")
 ```
 
 Depend on a release tag, never on `main`. `from:` takes every release below the next major; pin
