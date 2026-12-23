@@ -1,6 +1,5 @@
 import Foundation
 import os
-import Synchronization
 
 /// The package's one entry point: consent gate, durable queue, batching,
 /// backoff, and the retention counters, over a transport it knows nothing
@@ -260,18 +259,16 @@ public final class SignalRecorder: Sendable {
             return (current.drain?.task, preempted)
         }
         preempted?.cancel()
-        let finished = OneShot()
-        // Unstructured, so a cancelled caller need not wait for it to end.
+        // Unstructured, so a cancelled caller need not wait for it to end. The
+        // stream ends its iteration on the finish or on the caller's own
+        // cancellation, whichever comes first.
+        let (finished, continuation) = AsyncStream.makeStream(of: Void.self)
         Task { [writer] in
             await pass?.value
             await writer.awaitPendingWrites()
-            finished.fire()
+            continuation.finish()
         }
-        await withTaskCancellationHandler {
-            await finished.wait()
-        } onCancel: {
-            finished.fire()
-        }
+        for await _ in finished {}
     }
 
     /// Erases everything the package persists. Wire it into the host's
@@ -839,40 +836,4 @@ public final class SignalRecorder: Sendable {
             _ = scheduleDrain(&current, after: configuration.transmitInterval)
         }
     }
-}
-
-/// A wait that ends once, on the first `fire()`, whether that lands before
-/// the wait begins or after.
-private final class OneShot: Sendable {
-    // MARK: Internal
-
-    func fire() {
-        let waiting: CheckedContinuation<Void, Never>? = state.withLock { state in
-            defer { state = .fired }
-            guard case let .waiting(continuation) = state else { return nil }
-            return continuation
-        }
-        waiting?.resume()
-    }
-
-    func wait() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let fired: Bool = state.withLock { state in
-                guard case .idle = state else { return true }
-                state = .waiting(continuation)
-                return false
-            }
-            if fired { continuation.resume() }
-        }
-    }
-
-    // MARK: Private
-
-    private enum State {
-        case idle
-        case waiting(CheckedContinuation<Void, Never>)
-        case fired
-    }
-
-    private let state = Mutex(State.idle)
 }
