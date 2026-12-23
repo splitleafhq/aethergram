@@ -49,8 +49,9 @@ ISSUE_URL_RE='github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/(issues|pull)/[0-9]+'
 CROSS_REPO_RE='[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+#[0-9]+'
 
 # A bare issue number from 200 on is almost never this repo's, which has not come that far. Raise the
-# floor before it does, or every commit that names one is refused.
-FOREIGN_NUMBER_RE='#([2-9][0-9]{2}|[0-9]{4,})'
+# floor before it does, or every commit that names one is refused. A name in front of the number points
+# at another repo, so there any number of three digits is refused.
+FOREIGN_NUMBER_RE='#([02-9][0-9]{2}|[0-9]{4,})|[a-zA-Z0-9_.-]#[0-9]{3}'
 
 # What a message must not carry: the tracked-file shapes, plus the trailer keys that only ever
 # appear in one. Trailers stay out of the file tier, where a doc naming the shape would refuse

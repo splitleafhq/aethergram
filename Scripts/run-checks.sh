@@ -123,7 +123,7 @@ fi
 
 # One row a shape the file scan refuses: what is staged, and the label its refusal must name,
 # since a line can match more than one pattern and only its own proves that one is there. The
-# message tier holds its own copy of each pattern, so its rows prove nothing about these. Rows are
+# message tier reads one expression of its own, so its rows prove nothing about these. Rows are
 # read on fd 3 so nothing in the loop can consume them from stdin.
 AT=@
 WHO=somebody
@@ -151,6 +151,7 @@ an email address|email address|write to someone${AT}example.com
 a cross-repo issue reference|cross-repo issue reference|see foo/bar#$FOREIGN
 a cross-repo reference to a dotted name|cross-repo issue reference|see foo/.bar.baz#$NEAR
 a foreign issue number|foreign issue number|see #$FOREIGN
+another repo's name on a low number|foreign issue number|see widget#$OWN
 a private record reference|private record reference|see DR-$FOREIGN
 a private ruling reference|private record reference|see RL-$FOREIGN
 an issue URL|issue or pull request URL|see github.com/foo/bar/issues/$FOREIGN
@@ -206,6 +207,7 @@ an email address|body|Reported by someone${AT}example.com.
 a cross-repo issue reference|body|See foo/bar#$NEAR.
 a cross-repo reference to a dotted name|body|See foo/.bar.baz#$NEAR.
 an issue number|body|See #$FOREIGN for why.
+another repo's name on a low number|body|See widget#$OWN.
 a pull request number ending the subject|subject|fix: crash when the widget reloads (#$FOREIGN)
 GitHub's merge subject|subject|Merge pull request #$FOREIGN from seriouslysean/x
 a private record reference|body|See DR-$FOREIGN.
