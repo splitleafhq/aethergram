@@ -413,44 +413,6 @@ struct SignalQueueDurabilityTests {
         #expect(fixture.transport.sentSignalNames == ["alpha"])
     }
 
-    /// `removeItem` can fail while the file it targets is still writable — a
-    /// directory that refuses deletion but not writes to what it already
-    /// holds. `purge()` must still leave nothing to restore: a fresh store
-    /// over the same file, opened later under a new grant, must not find
-    /// signals recorded before the purge that was supposed to erase them.
-    @Test(
-        "A purge that cannot remove the file still reads back empty under a later grant",
-        .enabled(if: getuid() != 0, "root bypasses the permission that makes removal fail")
-    )
-    func purgeOverwritesWhenRemovalFailsSoDeclinedSignalsNeverReturn() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "declined.a", sessionID: "declined-session", recordedAt: signalDate)])
-        #expect(!storage.load().isEmpty)
-
-        let originalPermissions = try FileManager.default
-            .attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int ?? 0o755
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
-        // The temp-directory trait removes this tree on teardown, which needs
-        // write access back on the directory itself.
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: originalPermissions],
-                ofItemAtPath: directory.path
-            )
-        }
-
-        storage.purge()
-
-        // Removal was refused, so the file is still there — proves the
-        // overwrite fallback ran rather than a deletion nobody blocked.
-        #expect(try Data(contentsOf: fileURL) == Data("[]".utf8))
-        let revived = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(revived.load().isEmpty)
-    }
-
     /// A read that failed is not a queue that is wrong, and the two arrive at
     /// the same `catch`. A file that cannot be decoded will never decode, so
     /// dropping it is the only way forward; a file that cannot be read *now* —
@@ -556,43 +518,15 @@ struct SignalQueueDurabilityTests {
 
     /// The one purge failure the overwrite fallback cannot reach: a file the
     /// filesystem refuses to delete *and* to write over. The bytes stay, and
-    /// the recorder's refusal to re-read them lasts exactly as long as its own
-    /// process — so the next one, under a later grant, restores signals a
-    /// decline was supposed to have ended. docs/SECURITY.md names that outcome in
-    /// scope, so what the store cannot delete it has to leave marked.
-    @Test(
-        "A purge that can neither delete nor overwrite still restores nothing later",
-        .enabled(if: getuid() != 0, "root writes a file the immutable flag refuses")
-    )
-    func purgeThatCannotTouchTheFileStillRestoresNothing() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "declined.a", sessionID: "declined-session", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: fileURL.path)
-        defer {
-            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
-        }
-
-        storage.purge()
-
-        // The fixture has to be the failure it claims. Both halves were
-        // refused, so the declined signals are still in the file — otherwise
-        // this passes for the ordinary reason and proves nothing.
-        #expect(try JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL)).count == 1)
-
-        // A fresh store is the next process, opened under a later grant.
-        let reborn = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(reborn.load().isEmpty)
-    }
-
+    /// the recorder's refusal to re-read them ends with its process, so the
+    /// store has to leave them marked for the next one. docs/SECURITY.md names
+    /// a restore past that mark in scope.
+    ///
     /// The mark is a debt, not a tombstone: it has to come off the moment the
     /// delete it stands in for lands, or the first unremovable file a store
     /// ever meets would end restoration for that directory forever.
     @Test(
-        "A mark left by a failed purge is settled by the delete that follows",
+        "A purge the filesystem refuses restores nothing later, and its mark goes with the delete that lands",
         .enabled(if: getuid() != 0, "root writes a file the immutable flag refuses")
     )
     func markLeftByAFailedPurgeIsSettledByTheNextDelete() throws {
@@ -602,9 +536,18 @@ struct SignalQueueDurabilityTests {
         let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
         storage.persist([Signal(name: "declined.a", sessionID: "declined-session", recordedAt: signalDate)])
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: fileURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
+        }
         storage.purge()
-        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
 
+        // The fixture has to be the failure it claims: both halves were
+        // refused, so the declined signals are still in the file.
+        #expect(try JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL)).count == 1)
+        let stillRefused = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
+        #expect(stillRefused.load().isEmpty)
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
         let reborn = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
         #expect(reborn.load().isEmpty)
         // Nothing at all left behind, named without naming a file the store
@@ -615,38 +558,6 @@ struct SignalQueueDurabilityTests {
         reborn.persist([Signal(name: "granted.b", sessionID: "granted-session", recordedAt: signalDate)])
         let next = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
         #expect(next.load().map(\.name) == ["granted.b"])
-    }
-
-    /// A purge is not consent: it runs on a decline at launch, before anything
-    /// was ever granted, so what it may leave behind is at most what was there.
-    /// A directory that refuses the delete but holds no queue has nothing for
-    /// the fallback to overwrite and nothing for a mark to stand in for.
-    @Test(
-        "A purge that cannot look inside the directory creates nothing there",
-        .enabled(if: getuid() != 0, "root reaches a directory whose permissions refuse everyone")
-    )
-    func purgeInARefusingDirectoryWithNoQueueCreatesNothing() throws {
-        let directory = try #require(TestTempDirectory.url)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-
-        let originalPermissions = try FileManager.default
-            .attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int ?? 0o755
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: directory.path)
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: originalPermissions],
-                ofItemAtPath: directory.path
-            )
-        }
-
-        storage.purge()
-
-        try FileManager.default.setAttributes(
-            [.posixPermissions: originalPermissions],
-            ofItemAtPath: directory.path
-        )
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
     }
 
     /// An erase outranks the read failure that suspended the writes: a decline

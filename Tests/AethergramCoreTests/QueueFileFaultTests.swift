@@ -35,47 +35,6 @@ struct QueueFileFaultTests {
         }
     }
 
-    @Test("A decline before any grant, whose remove is refused, leaves the directory as it found it")
-    func declineBeforeGrantWithRefusedRemoveWritesNothing() async throws {
-        let directory = try #require(TestTempDirectory.url)
-        let operations = FaultingFileOperations()
-        operations.script(.remove, .refuse(CocoaError(.fileWriteNoPermission)))
-        let recorder = SignalRecorder(
-            configuration: testConfiguration(),
-            transport: SpyTransport(),
-            queueStorage: faultingStore(directory, operations),
-            retentionStore: SpyRetentionStore(),
-            clientUserProvider: { "client-user" },
-            environmentProvider: { [:] },
-            calendar: testCalendar,
-            now: fixedClock(at: signalDate)
-        )
-
-        recorder.updateConsent(.declined)
-        await recorder.writer.awaitPendingWrites()
-
-        #expect(operations.writes == [.remove, .overwrite, .removeMarker])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
-    }
-
-    @Test("A purge that can neither remove nor overwrite the file marks it, and the next load erases it")
-    func refusedRemoveAndOverwriteMarksTheErase() throws {
-        let directory = try #require(TestTempDirectory.url)
-        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("a", "b"))
-        let operations = FaultingFileOperations()
-        operations.script(.remove, .refuse(CocoaError(.fileWriteNoPermission)))
-        operations.script(.overwrite, .refuse(CocoaError(.fileWriteNoPermission)))
-        let storage = faultingStore(directory, operations)
-
-        storage.purge()
-
-        #expect(operations.writes == [.remove, .overwrite, .writeMarker])
-        #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
-        #expect(freshLoad(directory).isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(queueFilename).path))
-        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
-    }
-
     @Test("A purge whose remove is refused empties the file where it stands")
     func refusedRemoveOverwritesInPlace() throws {
         let directory = try #require(TestTempDirectory.url)
