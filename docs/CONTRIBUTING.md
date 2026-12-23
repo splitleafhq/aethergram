@@ -18,7 +18,7 @@ The hooks run `Scripts/scan-for-leaks.sh`, over the staged tree before the commi
 message as it is written. It touches no network and takes milliseconds.
 
 Run `Scripts/check` before a push; a machine without a shared pre-push hook runs it by hand. That runs `Scripts/check-release-heading.sh` for each `v*` tag at HEAD (a tag being pushed is at HEAD), as CI does on a tag push, then `Scripts/run-checks.sh`, so a push cannot fail CI's suite.
-It takes a few minutes.
+It takes about a minute.
 
 CI needs a Mac from GitHub, which sometimes has none and fails the run with "The job was not acquired by
 Runner". No test ran, so there is nothing to fix: `.github/workflows/retry-mac.yml` tries again every few
@@ -59,9 +59,9 @@ Deepen a shallow clone with `git fetch --unshallow --tags` first. The gates, in 
 | Privacy manifest | `PrivacyInfo.xcprivacy` declares Product Interaction and Device ID, neither linked nor used for tracking, for analytics alone, and no tracking, tracking domain, or required-reason API. The iOS build ships it unchanged in the adapter's bundle, and no other bundle carries one |
 | watchOS build | The package builds for watchOS in release at its declared floor, watchOS 11 |
 | Consumer fixture | `Tests/Fixtures/ConsumerHost`, a package that imports the umbrella alone with no upcoming-feature flag, builds for iOS as extension-safe, and the root package takes nothing from it |
-| API break | The working tree's public API, diffed against the last release tag, breaks nothing the release in `CHANGELOG.md`'s top heading may break: nothing in a patch or a minor, anything in a major |
 | Release heading | `Scripts/check-release-heading.sh` refuses a heading that names another release, has no date, or uses a hyphen for the dash |
 | Version stamp | `Scripts/check-version-stamp.sh` refuses a tree whose `Aethergram.version`, the `sdk.version` every signal carries, is not the version in `CHANGELOG.md`'s top heading. The release heading gate holds that heading to the tag, so the three agree on a release |
+| API break | The working tree's public API, diffed against the last release tag before HEAD, breaks nothing the release in `CHANGELOG.md`'s top heading may break: nothing in a patch or a minor, anything in a major. It runs beside the builds, because it takes as long as they do |
 | Suite | `swift test` passes and runs at least `ROOT_TESTS_FLOOR` tests |
 
 Each gate is first watched refusing known-bad input — a copy of the package broken on purpose, a
