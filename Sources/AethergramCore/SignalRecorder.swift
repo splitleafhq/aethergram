@@ -631,7 +631,13 @@ public final class SignalRecorder: Sendable {
             guard current.drainHolds(slot) else { return nil }
             current.drain?.isRunning = true
             restoreQueueIfNeeded(&current)
-            guard !current.pending.isEmpty else { return nil }
+            guard !current.pending.isEmpty else {
+                // Freed in the section that found nothing left, so a record or
+                // a `flushAndWait()` that lands next gets a drain of its own
+                // rather than one that has already decided to stop.
+                current.drain = nil
+                return nil
+            }
             guard let clientUser = clientUserProvider() else {
                 // Counted as a failure so the capped backoff damps the retry:
                 // a host that never resolves an identifier would otherwise be
@@ -658,7 +664,7 @@ public final class SignalRecorder: Sendable {
         // enqueue's own in-lock persist land first, then get clobbered by
         // this stale (already-drained) snapshot arriving after it, silently
         // dropping the newly enqueued signal from durable storage.
-        let applied: (keepDraining: Bool, overflowDropped: Int)? = lock.withLock { current in
+        let overflowDropped: Int? = lock.withLock { current in
             // A verdict on a batch an erase has since dropped applies to
             // nothing: its removal would take the front off a queue recorded
             // after the erase.
@@ -670,34 +676,35 @@ public final class SignalRecorder: Sendable {
                 current.consecutiveFailures = 0
                 current.retryNotBefore = nil
                 writer.persist(current.pending)
-                var overflowDropped = 0
-                if current.pending.count < configuration.queueLimit {
-                    overflowDropped = current.droppedInOverflow
-                    current.droppedInOverflow = 0
-                }
-                return (!current.pending.isEmpty, overflowDropped)
+                guard current.pending.count < configuration.queueLimit else { return 0 }
+                defer { current.droppedInOverflow = 0 }
+                return current.droppedInOverflow
             case .retryable:
                 current.inFlight = 0
                 oweRetry(&current)
-                return (false, 0)
+                return 0
             }
         }
-        guard let applied else {
+        guard let overflowDropped else {
             logger.info("send outcome discarded count=\(count) reason=erased")
             return false
         }
-        if applied.overflowDropped > 0 {
-            logger.info("queue overflow ended dropped=\(applied.overflowDropped)")
+        if overflowDropped > 0 {
+            logger.info("queue overflow ended dropped=\(overflowDropped)")
         }
+        // Whether anything is left is the next claim's to find, because it
+        // frees the slot on the answer.
         switch outcome {
         case .delivered:
             logger.info("send ok count=\(count)")
+            return true
         case let .permanent(reason):
             logger.error("send dropped count=\(count) reason=\(reason, privacy: .public)")
+            return true
         case let .retryable(reason):
             logger.info("send retry count=\(count) reason=\(reason, privacy: .public)")
+            return false
         }
-        return applied.keepDraining
     }
 
     /// Makes `change`, drops everything collected under the grant, in memory
@@ -819,20 +826,20 @@ public final class SignalRecorder: Sendable {
         return max(0, ContinuousClock.now.duration(to: deadline) / .seconds(1))
     }
 
-    /// Gives the slot back and decides the next drain in the same lock section.
+    /// Gives back the slot of a drain that stopped on a failure, and schedules
+    /// the retry in the same lock section. One that emptied the queue gave its
+    /// slot back at the claim that found nothing.
     ///
     /// Both halves have to happen here. A record that landed while this drain
-    /// was running found the slot taken and scheduled nothing, so anything
-    /// still queued now has nobody coming for it: deciding after the release
-    /// would leave the same gap one lock section wide. And only the drain that
-    /// holds the slot may free it — a cancelled or superseded one would evict
-    /// the drain that replaced it.
+    /// was running found the slot taken and scheduled nothing, so what is
+    /// queued has nobody else coming for it. And only the drain that holds the
+    /// slot may free it — a cancelled or superseded one would evict the drain
+    /// that replaced it.
     private func releaseDrainSlot(_ slot: Int) {
         lock.withLock { current in
             guard current.drainHolds(slot) else { return }
             current.drain = nil
-            guard !current.pending.isEmpty else { return }
-            // The steady interval, or the later retry a failure owes.
+            // The steady interval, or the later retry the failure owes.
             _ = scheduleDrain(&current, after: configuration.transmitInterval)
         }
     }
