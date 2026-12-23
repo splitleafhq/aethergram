@@ -5,11 +5,12 @@ What each release changed that a host can see. What a version number promises is
 
 ## 3.0.0 — 2026-12-23
 
-One change to the API list. The payload is unchanged, `sdk.version` aside.
+Two changes to the API list. The payload is unchanged, `sdk.version` aside.
 
 - `SignalQueueStorage.load()` throws, and `FileSignalQueueStorage.load()` does when its file, or the
   directory around it, cannot be read. A conformance whose `load()` does not throw still compiles;
   code that calls `load()` itself needs a `try`.
+- `EnvironmentSnapshot.current()` loses its `fileManager:` parameter, which 2.1.1 stopped reading.
 - A queue that could not be read is sent by the process that finds it readable again. It was kept
   ahead of every later write but left for the next process to send, because the store found it
   readable and had no way to tell the recorder.

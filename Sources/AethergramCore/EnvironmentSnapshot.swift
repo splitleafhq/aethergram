@@ -116,15 +116,12 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
     ///   - locale: Supplies the region and the language the app runs in.
     ///   - processInfo: Supplies the OS version, and the simulator's model
     ///     identifier, whose presence marks a simulator run.
-    ///   - fileManager: Unused, since the channel does not depend on whether the
-    ///     receipt file exists. Kept so the public signature does not change.
     ///   - preferredLanguages: The user's languages, most preferred first,
     ///     which the preferred language is read from.
     public static func current(
         bundle: Bundle = .main,
         locale: Locale = .current,
         processInfo: ProcessInfo = .processInfo,
-        fileManager: FileManager = .default,
         preferredLanguages: [String] = Locale.preferredLanguages
     ) -> EnvironmentSnapshot {
         let version = processInfo.operatingSystemVersion
