@@ -12,10 +12,6 @@ public enum RunContextChannel: String, Sendable {
     case dev
     case beta
     case store
-
-    init(isTestFlight: Bool, isAppStore: Bool) {
-        self = isTestFlight ? .beta : (isAppStore ? .store : .dev)
-    }
 }
 
 /// The authored default payload: what the package attaches to every signal
@@ -135,13 +131,6 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         // One read, two answers: the presence of the identifier is what makes
         // this a simulator, and its value is the model to report.
         let simulatorModel = processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"]
-        let isSimulator = simulatorModel != nil
-        let distribution = buildChannel(
-            isDebug: isDebugBuild,
-            isSimulator: isSimulator,
-            isMacOS: isMacOSPlatform,
-            receipts: receiptURLs(in: bundle)
-        )
         return EnvironmentSnapshot(
             appVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             appBuild: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
@@ -150,7 +139,11 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
             systemMajorVersion: version.majorVersion,
             systemMinorVersion: version.minorVersion,
             systemPatchVersion: version.patchVersion,
-            channel: RunContextChannel(isTestFlight: distribution.isTestFlight, isAppStore: distribution.isAppStore),
+            channel: buildChannel(
+                isDebug: isDebugBuild,
+                isSimulator: simulatorModel != nil,
+                receipts: receiptURLs(in: bundle)
+            ),
             region: locale.region?.identifier ?? "",
             // The subtag before the first `-` or `_`, split as the vendor's SDK splits it.
             preferredLanguage: preferredLanguages.first.map { String($0.prefix { $0 != "-" && $0 != "_" }) } ?? "",
@@ -193,9 +186,10 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
     /// install can name `sandboxReceipt` too, so it is not told apart from
     /// TestFlight.
     ///
-    /// Debug, simulator and macOS short-circuit both answers: a simulator names
-    /// its receipt `receipt`, so reading the name there reports every simulator
-    /// run as App Store.
+    /// Debug and simulator runs are `dev` before any name is read: a simulator
+    /// names its receipt `receipt`, so reading it there reports every simulator
+    /// run as App Store. macOS hands over no receipt, so it is `dev` too.
+    ///
     /// `AppTransaction.shared.environment` does not replace this. Apple
     /// documents that both development-signed builds run from Xcode and
     /// TestFlight installs use the sandbox environment, so `.sandbox` cannot
@@ -204,13 +198,12 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
     static func buildChannel(
         isDebug: Bool,
         isSimulator: Bool,
-        isMacOS: Bool,
         receipts: [URL]
-    ) -> (isTestFlight: Bool, isAppStore: Bool) {
-        guard !isDebug, !isSimulator, !isMacOS else { return (false, false) }
+    ) -> RunContextChannel {
+        guard !isDebug, !isSimulator else { return .dev }
         let names = receipts.map(\.lastPathComponent)
-        let isTestFlight = names.contains("sandboxReceipt")
-        return (isTestFlight, !isTestFlight && names.contains("receipt"))
+        if names.contains("sandboxReceipt") { return .beta }
+        return names.contains("receipt") ? .store : .dev
     }
 
     /// Where the receipts for the bundle at `bundleURL` live, asking
@@ -253,22 +246,12 @@ public struct EnvironmentSnapshot: Equatable, Sendable {
         #endif
     }
 
-    /// macOS is a test host for this package rather than a shipping platform,
-    /// so neither distribution channel claims it.
-    private static var isMacOSPlatform: Bool {
-        #if os(macOS)
-            true
-        #else
-            false
-        #endif
-    }
-
     /// The receipt locations for `bundle`: its `appStoreReceiptURL` and, for an
     /// app extension, the containing app bundle's.
     ///
-    /// Not read on macOS: `appStoreReceiptURL` is deprecated there in favour of
-    /// an async StoreKit call a synchronous snapshot cannot make, and
-    /// `buildChannel` answers false for that platform anyway.
+    /// None on macOS, which is a test host for this package rather than a
+    /// shipping platform: `appStoreReceiptURL` is deprecated there in favour of
+    /// an async StoreKit call a synchronous snapshot cannot make.
     private static func receiptURLs(in bundle: Bundle) -> [URL] {
         #if os(macOS)
             []

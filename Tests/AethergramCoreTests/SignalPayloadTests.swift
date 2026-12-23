@@ -8,20 +8,18 @@ import Testing
 /// parameters on top of all three.
 @Suite("Signal payload", .tempDirectory, .tags(.wireFormat))
 struct SignalPayloadTests {
-    /// A named case rather than a tuple: four booleans-and-a-path in positional
-    /// form is exactly the shape that gets silently transposed on edit.
+    /// A named case rather than a tuple: booleans and a path in positional form
+    /// is exactly the shape that gets silently transposed on edit.
     struct NonShippingBuild {
         static let all: [NonShippingBuild] = [
-            NonShippingBuild(isDebug: true, isSimulator: true, isMacOS: false, receipt: "/x/receipt"),
-            NonShippingBuild(isDebug: true, isSimulator: false, isMacOS: false, receipt: "/x/receipt"),
-            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receipt: "/x/receipt"),
-            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receipt: "/x/sandboxReceipt"),
-            NonShippingBuild(isDebug: false, isSimulator: false, isMacOS: true, receipt: "/x/receipt")
+            NonShippingBuild(isDebug: true, isSimulator: true, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: true, isSimulator: false, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: false, isSimulator: true, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: false, isSimulator: true, receipt: "/x/sandboxReceipt")
         ]
 
         let isDebug: Bool
         let isSimulator: Bool
-        let isMacOS: Bool
         let receipt: String
     }
 
@@ -330,20 +328,17 @@ struct SignalPayloadTests {
     /// the name alone reported every simulator run as an App Store install.
     /// `runContext.channel` exists to separate real usage from ours, so that
     /// answer put a developer's own device inside every App Store filter.
-    /// Debug, simulator and macOS short-circuit both flags.
     @Test(
-        "Debug, simulator and macOS builds claim neither distribution channel",
+        "Debug and simulator builds claim neither distribution channel",
         arguments: NonShippingBuild.all
     )
     func developmentBuildsClaimNoChannel(build: NonShippingBuild) {
         let channel = EnvironmentSnapshot.buildChannel(
             isDebug: build.isDebug,
             isSimulator: build.isSimulator,
-            isMacOS: build.isMacOS,
             receipts: [URL(filePath: build.receipt)]
         )
-        #expect(channel.isTestFlight == false)
-        #expect(channel.isAppStore == false)
+        #expect(channel == .dev)
     }
 
     /// An installed build can be told where its receipt is while no file is
@@ -365,10 +360,9 @@ struct SignalPayloadTests {
         let channel = EnvironmentSnapshot.buildChannel(
             isDebug: false,
             isSimulator: false,
-            isMacOS: false,
             receipts: paths.map { URL(filePath: $0) }
         )
-        #expect(RunContextChannel(isTestFlight: channel.isTestFlight, isAppStore: channel.isAppStore) == expected)
+        #expect(channel == expected)
     }
 
     /// Either bundle may be the only one that names the receipt, so both are
