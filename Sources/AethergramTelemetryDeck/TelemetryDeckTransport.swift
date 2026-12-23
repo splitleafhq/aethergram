@@ -176,14 +176,9 @@ public struct TelemetryDeckTransport: SignalTransport {
 /// One element of the v2 ingest array. Field names are the vendor's, spelled
 /// exactly, because they are the wire contract.
 ///
-/// The encoder is written out rather than synthesised. Synthesis would produce
-/// the same bytes, but it leaves eight stored properties with no readable use
-/// site, which is indistinguishable from eight dead fields; spelling the
-/// contract makes it reviewable and keeps the `floatValue` omission a decision
-/// rather than a side effect of `encodeIfPresent`.
+/// The encoding is synthesised, as the vendor's own body's is: the property
+/// names are the wire names, and a nil `floatValue` leaves its key out.
 struct TelemetryDeckSignalBody: Encodable {
-    // MARK: Internal
-
     let receivedAt: Date
     let appID: String
     let clientUser: String
@@ -192,32 +187,4 @@ struct TelemetryDeckSignalBody: Encodable {
     let floatValue: Double?
     let payload: [String: String]
     let isTestMode: String
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(receivedAt, forKey: .receivedAt)
-        try container.encode(appID, forKey: .appID)
-        try container.encode(clientUser, forKey: .clientUser)
-        try container.encode(sessionID, forKey: .sessionID)
-        try container.encode(type, forKey: .type)
-        // Omitted rather than sent as null: the vendor treats an absent
-        // `floatValue` as "this signal has no measure", and a null is a decode
-        // error rather than the same thing.
-        try container.encodeIfPresent(floatValue, forKey: .floatValue)
-        try container.encode(payload, forKey: .payload)
-        try container.encode(isTestMode, forKey: .isTestMode)
-    }
-
-    // MARK: Private
-
-    private enum CodingKeys: String, CodingKey {
-        case receivedAt
-        case appID
-        case clientUser
-        case sessionID
-        case type
-        case floatValue
-        case payload
-        case isTestMode
-    }
 }
