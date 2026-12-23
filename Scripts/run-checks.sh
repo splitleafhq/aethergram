@@ -766,7 +766,7 @@ fi
 it "a heading naming another release, one with no date, or a hyphen for the dash is refused"
 MISSING=""
 for CASE in "## 0.3.2 $EM 2026-09-23|the top heading is" "## 0.4.0|is not" "## 0.4.0 - 2026-09-23|is not" \
-    "## Unreleased|the top heading is" "## 0.4.0 $EM soon|is not"; do
+    "## Unreleased|the top heading is" "## 0.4.0 $EM soon|is not" "##$(printf '\t')0.4.0 $EM 2026-10-01|is not"; do
     HEADING="${CASE%|*}"; REASON="${CASE##*|}"
     heading_fixture "$HEADING" "$TMP/changelog-bad"
     OUT="$(heading_gate v0.4.0 "$TMP/changelog-bad" 2>&1)"; GATE_RC=$?
@@ -783,11 +783,16 @@ else
     pass
 fi
 
-it "a tag that is not vX.Y.Z cannot run the heading gate"
-OUT="$(heading_gate 0.4.0 "$TMP/changelog-good" 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 2 ]; then
-    printf '%s\n' "$OUT"
-    fail "a tag with no v exited $GATE_RC rather than 2"
+# SemVer 2.0.0 item 2: a version number must not contain leading zeroes.
+it "a tag that is not vX.Y.Z, or has a leading zero, cannot run the heading gate"
+MISSING=""
+heading_fixture "## 0.04.0 $EM 2026-10-01" "$TMP/changelog-zero"
+for CASE in "0.4.0|$TMP/changelog-good" "v0.04.0|$TMP/changelog-zero"; do
+    OUT="$(heading_gate "${CASE%|*}" "${CASE##*|}" 2>&1)"; GATE_RC=$?
+    [ "$GATE_RC" -eq 2 ] || MISSING="$MISSING [${CASE%|*}: exit $GATE_RC, $OUT]"
+done
+if [ -n "$MISSING" ]; then
+    fail "exited other than 2:$MISSING"
 else
     pass
 fi
@@ -820,7 +825,8 @@ heading_fixture "## 0.4.0.1 $EM 2026-10-01" "$TMP/changelog-four-part"
 # A tab after the hashes is still the top heading, so the 0.3.2 heading under it is not the one read.
 heading_fixture "$(printf '##\t0.4.0 %s 2026-10-01' "$EM")" "$TMP/changelog-tabbed"
 for CASE in "0.3.2|$TMP/changelog-good" "0.4.1|$TMP/changelog-good" "0.4.0|$TMP/changelog-unreleased" \
-    "0.4.0|$TMP/changelog-suffixed" "0.4.0|$TMP/changelog-four-part" "0.3.2|$TMP/changelog-tabbed"; do
+    "0.4.0|$TMP/changelog-suffixed" "0.4.0|$TMP/changelog-four-part" "0.3.2|$TMP/changelog-tabbed" \
+    "0.04.0|$TMP/changelog-zero"; do
     STAMP="${CASE%|*}"; AGAINST="${CASE##*|}"
     stamp_fixture "    static let version = \"$STAMP\"" "$TMP/stamp-bad.swift"
     OUT="$(stamp_gate "$TMP/stamp-bad.swift" "$AGAINST" 2>&1)"; GATE_RC=$?

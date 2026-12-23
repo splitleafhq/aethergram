@@ -27,11 +27,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "tag $TAG is not vX.Y.Z"
+printf '%s\n' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' || die "tag $TAG is not vX.Y.Z"
 VERSION="${TAG#v}"
 [ -r "$CHANGELOG" ] || die "no changelog at $CHANGELOG"
 
-TOP="$(sed -n '/^## /{p;q;}' "$CHANGELOG")"
+# A tab after the hashes is a heading too, and skipping one would read the release under it.
+TOP="$(sed -n '/^##[[:space:]]/{p;q;}' "$CHANGELOG")"
 [ -n "$TOP" ] || die "$CHANGELOG has no ## heading"
 
 # The dash is U+2014, as in every entry before it; the bytes are matched, so no locale is needed.
@@ -42,7 +43,7 @@ if [ -n "$DATE" ] && [ "$TOP" = "## $VERSION $DASH $DATE" ]; then
     exit 0
 fi
 
-HEADING_VERSION="$(printf '%s\n' "$TOP" | sed -n 's/^## \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+HEADING_VERSION="$(printf '%s\n' "$TOP" | sed -n 's/^##[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
 if [ "$HEADING_VERSION" != "$VERSION" ]; then
     printf 'release heading: the top heading is "%s", but the tag is %s\n' "$TOP" "$TAG"
 else

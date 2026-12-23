@@ -53,7 +53,7 @@ if [ -z "$SCRATCH" ]; then
 fi
 mkdir -p "$SCRATCH" || die "cannot create $SCRATCH"
 
-is_version() { printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
+is_version() { printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$'; }
 
 # No `sort -V` under dash: compare field by field. Prints -1, 0, or 1.
 compare_versions() {
@@ -83,8 +83,8 @@ if [ -z "$RELEASE" ]; then
     else
         CHANGELOG="$(cat "$ROOT/docs/CHANGELOG.md" 2>/dev/null)" || die "no docs/CHANGELOG.md"
     fi
-    TOP="$(printf '%s\n' "$CHANGELOG" | sed -n '/^## /{p;q;}')"
-    RELEASE="$(printf '%s\n' "$TOP" | sed -n 's/^## \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    TOP="$(printf '%s\n' "$CHANGELOG" | sed -n '/^##[[:space:]]/{p;q;}')"
+    RELEASE="$(printf '%s\n' "$TOP" | sed -n 's/^##[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
     # An `## Unreleased` heading says nothing about what the release may break, so it cannot pass.
     is_version "$RELEASE" || die "docs/CHANGELOG.md's top heading carries no X.Y.Z version: '$TOP'"
 fi

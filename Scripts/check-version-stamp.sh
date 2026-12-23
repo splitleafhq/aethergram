@@ -44,7 +44,7 @@ TOP="$(sed -n '/^##[[:space:]]/{p;q;}' "$CHANGELOG")"
 # The heading's first word, whole: `2.1.0x` and `2.1.0.1` name no release, where a prefix would
 # read both as 2.1.0.
 HEADING_VERSION="$(printf '%s\n' "$TOP" | sed 's/^##[[:space:]]*//; s/[[:space:]].*$//')"
-printf '%s\n' "$HEADING_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || HEADING_VERSION=""
+printf '%s\n' "$HEADING_VERSION" | grep -Eq '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$' || HEADING_VERSION=""
 
 if [ "$STAMP" = "$HEADING_VERSION" ]; then
     printf 'version stamp: Aethergram.version %s is the release in "%s"\n' "$STAMP" "$TOP"
