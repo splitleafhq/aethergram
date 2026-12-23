@@ -1,0 +1,47 @@
+name: Retry without a Mac
+
+# GitHub fails a job it finds no Mac for within about 15 minutes, and a retry minutes later
+# usually meets the same shortage. So this looks every four hours, off the hour because GitHub
+# delays schedules on it, and reruns only what never got a machine: a test that failed stays failed.
+
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: rerun what never got a machine
+        run: |
+          set -euo pipefail
+          # Six attempts at most, and two hours of rest after the last one.
+          runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?status=failure&per_page=50" --jq '
+            .workflow_runs[]
+            | select(.run_attempt < 6 and (now - (.updated_at | fromdate)) > 7200)
+            | [.id, .head_sha, .head_branch] | @tsv')
+          while IFS=$'\t' read -r id sha ref; do
+            [ -n "$id" ] || continue
+            # A newer commit, a deleted branch or a fork's branch: nothing waits on this run.
+            head=$(gh api "repos/$REPO/commits/$ref" --jq .sha 2>/dev/null) || continue
+            [ "$head" = "$sha" ] || continue
+            # A job that ran has a runner's name. One of those failing is a real failure.
+            idle=$(gh api "repos/$REPO/actions/runs/$id/jobs" --jq '
+              [.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")]
+              | length > 0 and all((.runner_name // "") == "")')
+            [ "$idle" = true ] || continue
+            echo "rerun $id on $ref"
+            gh run rerun "$id" --repo "$REPO" --failed
+          done <<< "$runs"

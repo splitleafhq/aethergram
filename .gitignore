@@ -10,3 +10,6 @@ Tests/Fixtures/ConsumerHost/Package.resolved
 
 # Agent worktrees
 .claude/worktrees/
+
+# Agent worktrees
+.claude/worktrees/
