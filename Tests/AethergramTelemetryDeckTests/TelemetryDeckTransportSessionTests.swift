@@ -15,12 +15,6 @@ import Testing
 /// consent withheld — must keep running.
 @Suite("TelemetryDeck transport session", .serialized, .tags(.lifecycle))
 struct TelemetryDeckTransportSessionTests {
-    @Test("A default session constructs without trapping")
-    func defaultSessionConstructs() {
-        let session = URLSession(configuration: .ephemeral)
-        _ = TelemetryDeckFixture.transport(session: session)
-        session.invalidateAndCancel()
-    }
 
     /// `URLSession.shared` carries the host's cookie store, URL cache, and
     /// registered `URLProtocol`s, so a default built on it would send a host

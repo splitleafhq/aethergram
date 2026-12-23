@@ -1,6 +1,7 @@
 @testable import AethergramCore
 import AethergramTestSupport
 import Foundation
+import Synchronization
 import Testing
 
 /// What the file store recovers when an operation fails, and what it must
@@ -35,47 +36,6 @@ struct QueueFileFaultTests {
         }
     }
 
-    @Test("A decline before any grant, whose remove is refused, leaves the directory as it found it")
-    func declineBeforeGrantWithRefusedRemoveWritesNothing() async throws {
-        let directory = try #require(TestTempDirectory.url)
-        let operations = FaultingFileOperations()
-        operations.script(.remove, .refuse(CocoaError(.fileWriteNoPermission)))
-        let recorder = SignalRecorder(
-            configuration: testConfiguration(),
-            transport: SpyTransport(),
-            queueStorage: faultingStore(directory, operations),
-            retentionStore: SpyRetentionStore(),
-            clientUserProvider: { "client-user" },
-            environmentProvider: { [:] },
-            calendar: testCalendar,
-            now: fixedClock(at: signalDate)
-        )
-
-        recorder.updateConsent(.declined)
-        await recorder.writer.awaitPendingWrites()
-
-        #expect(operations.writes == [.remove, .overwrite, .removeMarker])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
-    }
-
-    @Test("A purge that can neither remove nor overwrite the file marks it, and the next load erases it")
-    func refusedRemoveAndOverwriteMarksTheErase() throws {
-        let directory = try #require(TestTempDirectory.url)
-        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("a", "b"))
-        let operations = FaultingFileOperations()
-        operations.script(.remove, .refuse(CocoaError(.fileWriteNoPermission)))
-        operations.script(.overwrite, .refuse(CocoaError(.fileWriteNoPermission)))
-        let storage = faultingStore(directory, operations)
-
-        storage.purge()
-
-        #expect(operations.writes == [.remove, .overwrite, .writeMarker])
-        #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
-        #expect(freshLoad(directory).isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(queueFilename).path))
-        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
-    }
-
     @Test("A purge whose remove is refused empties the file where it stands")
     func refusedRemoveOverwritesInPlace() throws {
         let directory = try #require(TestTempDirectory.url)
@@ -87,7 +47,8 @@ struct QueueFileFaultTests {
         storage.purge()
 
         #expect(operations.writes == [.remove, .overwrite, .removeMarker])
-        #expect(freshLoad(directory).isEmpty)
+        // The bytes, because a load purges what it cannot decode and would hide a tail left behind.
+        #expect(try Data(contentsOf: directory.appendingPathComponent(queueFilename)) == Data("[]".utf8))
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
     }
 
@@ -105,7 +66,219 @@ struct QueueFileFaultTests {
         storage.purge()
 
         #expect(operations.writes == [.remove, .overwrite, .removeMarker])
-        #expect(freshLoad(directory).isEmpty)
+        #expect(try freshLoad(directory).isEmpty)
+    }
+
+    /// Written without finishing the erase first, the new queue would sit
+    /// under the mark, and the next process would erase it unsent.
+    @Test("A refused erase is finished before the next write, which the next process then keeps")
+    func refusedEraseIsFinishedBeforeTheNextWrite() throws {
+        let directory = try #require(TestTempDirectory.url)
+        let operations = FaultingFileOperations()
+        operations.script(.remove, .refuse(CocoaError(.fileWriteNoPermission)))
+        operations.script(.overwrite, .refuse(CocoaError(.fileWriteNoPermission)))
+        let storage = faultingStore(directory, operations)
+        storage.persist(signals("erased"))
+
+        storage.purge()
+        storage.persist(signals("later"))
+
+        #expect(try freshLoad(directory).map(\.name) == ["later"])
+    }
+
+    // MARK: Reads that fail
+
+    /// Read as empty, a queue out of reach for a moment — a protected file
+    /// while the device is locked, a container the process cannot look inside —
+    /// is written over by the next record. Both shapes, because a directory
+    /// that refuses the look also hides whether an erase is owed.
+    @Test(
+        "A queue that cannot be read throws rather than loading as empty",
+        .enabled(if: getuid() != 0, "root reads where the permissions refuse everyone"),
+        arguments: [queueFilename, ""]
+    )
+    func unreadableQueueThrows(refusing path: String) throws {
+        let directory = try #require(TestTempDirectory.url)
+        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
+        storage.persist(signals("pending"))
+        let refused = directory.appendingPathComponent(path).path
+        let permissions = try FileManager.default.attributesOfItem(atPath: refused)[.posixPermissions] as Any
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: refused)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: refused) }
+
+        #expect(throws: CocoaError.self) { try storage.load() }
+
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: refused)
+        #expect(try storage.load().map(\.name) == ["pending"])
+    }
+
+    /// The mark is all that says a readable file holds erased signals, so one
+    /// that cannot be looked for is not a mark that is not there.
+    @Test("A queue whose erase mark cannot be looked for throws rather than loading")
+    func unreadableMarkThrows() throws {
+        let directory = try #require(TestTempDirectory.url)
+        let operations = FaultingFileOperations()
+        let storage = faultingStore(directory, operations)
+        storage.persist(signals("pending"))
+        operations.script(.findMarker, .refuse(CocoaError(.fileReadNoPermission)))
+
+        #expect(throws: CocoaError.self) { try storage.load() }
+        #expect(try storage.load().map(\.name) == ["pending"])
+    }
+
+    /// Whichever comes first asks again: the next record, or the next send.
+    @Test(
+        "A queue that cannot be read is left alone, then goes ahead of what was recorded meanwhile",
+        arguments: [true, false]
+    )
+    func unreadableQueueRejoinsOnceItReads(recordsAgain: Bool) async throws {
+        let directory = try #require(TestTempDirectory.url)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("pending"))
+        let operations = FaultingFileOperations()
+        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)), times: 2)
+        let transport = SpyTransport(defaultOutcome: .retryable(reason: "held"))
+        let recorder = recorder(over: faultingStore(directory, operations), transport: transport)
+
+        recorder.updateConsent(.granted)
+        recorder.record("during")
+        recorder.writer.waitForPendingWrites()
+        #expect(operations.writes.isEmpty)
+
+        var names = ["pending", "during"]
+        if recordsAgain {
+            names.append("after")
+            recorder.record("after")
+            recorder.writer.waitForPendingWrites()
+            #expect(try freshLoad(directory).map(\.name) == names)
+        }
+        await recorder.flushAndWait()
+        #expect(transport.sentSignalNames == names)
+        #expect(try freshLoad(directory).map(\.name) == names)
+    }
+
+    /// The batch in flight is counted from the front of the queue, so signals
+    /// restored ahead of it would be removed by its verdict unsent. Putting
+    /// the read off instead would leave what is recorded meanwhile in memory
+    /// alone, through any flush, until the send was answered.
+    @Test("A queue that reads again during a send is written then, and costs none of its signals")
+    func queueReadableMidSendIsWrittenAndNotCountedAsSent() async throws {
+        let directory = try #require(TestTempDirectory.url)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("pending"))
+        let operations = FaultingFileOperations()
+        // The grant, the first record, the flush, and the claim.
+        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)), times: 4)
+        let transport = MidSendTransport()
+        let recorder = recorder(over: faultingStore(directory, operations), transport: transport)
+
+        recorder.updateConsent(.granted)
+        recorder.record("first")
+        let onDisk = Mutex<[String]>([])
+        transport.duringFirstSend = {
+            recorder.record("second")
+            recorder.flush()
+            let names = try? freshLoad(directory).map(\.name)
+            onDisk.withLock { $0 = names ?? [] }
+        }
+        await recorder.flushAndWait()
+
+        #expect(onDisk.withLock { $0 } == ["pending", "first", "second"])
+        #expect(transport.batches.map { $0.signals.map(\.name) } == [["first"], ["pending", "second"]])
+        #expect(try freshLoad(directory).isEmpty)
+    }
+
+    /// The batch in flight is the newest there is once an older queue reads
+    /// again, so an overflow that took from it would lose what a refused send
+    /// still owes.
+    @Test("A queue that reads again during a refused send loses its oldest to the limit, not the batch in flight")
+    func queueReadableMidSendOverflowsOldestFirst() async throws {
+        let directory = try #require(TestTempDirectory.url)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("old.0", "old.1"))
+        let operations = FaultingFileOperations()
+        // The grant, the first record, the flush, and the claim.
+        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)), times: 4)
+        let transport = MidSendTransport(outcome: .retryable(reason: "held"))
+        let recorder = recorder(
+            over: faultingStore(directory, operations),
+            transport: transport,
+            configuration: testConfiguration(queueLimit: 3, transmitInterval: 3600)
+        )
+
+        recorder.updateConsent(.granted)
+        recorder.record("in-flight")
+        transport.duringFirstSend = { recorder.record("later") }
+        await recorder.flushAndWait()
+
+        #expect(try freshLoad(directory).map(\.name) == ["old.1", "in-flight", "later"])
+    }
+
+    /// The queue in memory empties while the one on disk is still unread, and
+    /// an empty queue written then would erase it.
+    @Test("A send delivered while the queue cannot be read leaves it for the next flush to send")
+    func deliveryWhileUnreadableKeepsTheQueue() async throws {
+        let directory = try #require(TestTempDirectory.url)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("pending"))
+        let operations = FaultingFileOperations()
+        // The grant, the record, the flush, its claim, and the claim after the delivery.
+        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)), times: 5)
+        let transport = SpyTransport()
+        let recorder = recorder(over: faultingStore(directory, operations), transport: transport)
+
+        recorder.updateConsent(.granted)
+        recorder.record("recorded")
+        await recorder.flushAndWait()
+        #expect(transport.sentSignalNames == ["recorded"])
+        #expect(try freshLoad(directory).map(\.name) == ["pending"])
+
+        await recorder.flushAndWait()
+        #expect(transport.sentSignalNames == ["recorded", "pending"])
+    }
+
+    /// A retry owed keeps a flush from sending, not from writing: the host
+    /// flushes because the process may not live to the retry. The limit holds
+    /// over both halves of the queue.
+    @Test("A flush during a backoff writes a queue that reads again, up to the limit", arguments: [true, false])
+    func flushDuringBackoffWritesAQueueThatReadsAgain(awaited: Bool) async throws {
+        let directory = try #require(TestTempDirectory.url)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("old.0", "old.1"))
+        let operations = FaultingFileOperations()
+        // The grant, the record, the first flush, and its claim.
+        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)), times: 4)
+        let transport = SpyTransport(defaultOutcome: .retryable(reason: "held"))
+        let recorder = recorder(
+            over: faultingStore(directory, operations),
+            transport: transport,
+            configuration: testConfiguration(queueLimit: 2, transmitInterval: 3600)
+        )
+
+        recorder.updateConsent(.granted)
+        recorder.record("recorded")
+        await recorder.flushAndWait()
+        #expect(transport.sentSignalNames == ["recorded"])
+
+        if awaited { await recorder.flushAndWait() } else { recorder.flush() }
+
+        #expect(try freshLoad(directory).map(\.name) == ["old.1", "recorded"])
+        #expect(transport.batches.count == 1)
+    }
+
+    /// A decline reaches the file whether or not this process could read it,
+    /// and the writes resume for whatever the next grant records.
+    @Test("A decline erases a queue that could not be read, and a later grant writes again")
+    func declineErasesAnUnreadableQueue() throws {
+        let directory = try #require(TestTempDirectory.url)
+        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(signals("declined"))
+        let operations = FaultingFileOperations()
+        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)))
+        let recorder = recorder(over: faultingStore(directory, operations), transport: SpyTransport())
+
+        recorder.updateConsent(.granted)
+        recorder.updateConsent(.declined)
+        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(queueFilename).path))
+
+        recorder.updateConsent(.granted)
+        recorder.record("granted")
+        recorder.writer.waitForPendingWrites()
+        #expect(try freshLoad(directory).map(\.name) == ["granted"])
     }
 
     // MARK: Files past the limit
@@ -120,46 +293,20 @@ struct QueueFileFaultTests {
         try JSONEncoder().encode(names.map { signal($0) }).write(to: directory.appendingPathComponent(queueFilename))
         let operations = FaultingFileOperations()
         let transport = SpyTransport(defaultOutcome: .retryable(reason: "held"))
-        let recorder = SignalRecorder(
-            configuration: testConfiguration(queueLimit: 3),
+        let recorder = recorder(
+            over: faultingStore(directory, operations),
             transport: transport,
-            queueStorage: faultingStore(directory, operations),
-            retentionStore: SpyRetentionStore(),
-            clientUserProvider: { "client-user" },
-            environmentProvider: { [:] },
-            calendar: testCalendar,
-            now: fixedClock(at: signalDate)
+            configuration: testConfiguration(queueLimit: 3)
         )
 
         recorder.updateConsent(.granted)
-        await recorder.drain()
+        await recorder.flushAndWait()
         await recorder.writer.awaitPendingWrites()
 
         let kept = Array(names.suffix(3))
         #expect(transport.batches.first?.signals.map(\.name) == kept)
-        #expect(freshLoad(directory).map(\.name) == kept)
+        #expect(try freshLoad(directory).map(\.name) == kept)
         #expect(operations.writes == (count > 3 ? [.createDirectory, .replace] : []))
-    }
-
-    /// A late read — a read that failed at load and succeeded at a later
-    /// write — keeps the newest `queueLimit` of what the file held ahead of
-    /// the snapshot.
-    @Test("A late read of a file past the limit carries its newest signals ahead of the snapshot")
-    func lateReadCarriesTheNewestUpToTheLimit() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let names = (0 ..< 5).map { "old.\($0)" }
-        try JSONEncoder().encode(names.map { signal($0) }).write(to: directory.appendingPathComponent(queueFilename))
-        let operations = FaultingFileOperations()
-        let storage = faultingStore(directory, operations)
-        storage.adoptQueueLimit(3)
-        operations.script(.read, .refuse(CocoaError(.fileReadNoPermission)))
-
-        #expect(storage.load().isEmpty)
-        operations.clear()
-        storage.persist([signal("new")])
-        #expect(operations.writes == [.createDirectory, .replace])
-
-        #expect(freshLoad(directory).map(\.name) == names.suffix(3) + ["new"])
     }
 }
 
@@ -171,8 +318,25 @@ private func faultingStore(_ directory: URL, _ operations: FaultingFileOperation
     FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem, operations: operations)
 }
 
-private func freshLoad(_ directory: URL) -> [Signal] {
-    FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).load()
+private func recorder(
+    over storage: FileSignalQueueStorage,
+    transport: any SignalTransport,
+    configuration: AethergramConfiguration = testConfiguration(transmitInterval: 3600)
+) -> SignalRecorder {
+    SignalRecorder(
+        configuration: configuration,
+        transport: transport,
+        queueStorage: storage,
+        retentionStore: SpyRetentionStore(),
+        clientUserProvider: { "client-user" },
+        environmentProvider: { [:] },
+        calendar: testCalendar,
+        now: fixedClock(at: signalDate)
+    )
+}
+
+private func freshLoad(_ directory: URL) throws -> [Signal] {
+    try FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).load()
 }
 
 private func signal(_ name: String, detail: String = "value") -> Signal {

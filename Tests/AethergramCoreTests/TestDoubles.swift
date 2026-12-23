@@ -199,7 +199,9 @@ final class MidSendTransport: SignalTransport, @unchecked Sendable {
                 pending()
                 finished.open()
             }
-            await finished.wait()
+            // In a task of its own: an erase cancels this one, and the gate
+            // would end its wait there, with the work still running.
+            await Task { await finished.wait() }.value
         }
         return outcome
     }

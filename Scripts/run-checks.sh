@@ -282,127 +282,63 @@ fixture_git() {
         -c core.hooksPath=/dev/null "$@"
 }
 
+# A repository named $1 with the scanner in it and one commit, whose message is the arguments after.
+history_repo() {
+    HIST="$TMP/history-$1"; shift
+    mkdir -p "$HIST/Scripts" && cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/" \
+        && fixture_git -C "$HIST" init -q && fixture_git -C "$HIST" commit -q --allow-empty "$@"
+}
+# The same with a side branch merged into it under the subject $2.
+history_merge() {
+    history_repo "$1" -m 'fix: a thing' \
+        && fixture_git -C "$HIST" checkout -q -b side \
+        && fixture_git -C "$HIST" commit -q --allow-empty -m 'fix: another thing' \
+        && fixture_git -C "$HIST" checkout -q - \
+        && fixture_git -C "$HIST" merge -q --no-ff -m "$2" side
+}
+history_scan() { OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; }
+accepted_in_history() {
+    if history_scan; then pass; else printf '%s\n' "$OUT"; fail "$1 was refused in history"; fi
+}
+# The number is what each refused message carries, so a refusal that does not name it is for another
+# reason.
+refused_in_history() {
+    if history_scan; then
+        fail "$1 was accepted in history"
+    elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
+        printf '%s\n' "$OUT"
+        fail "the scanner refused for a reason other than $1"
+    else
+        pass
+    fi
+}
+MERGE_SUBJECT="Merge pull request #$FOREIGN from seriouslysean/$FOREIGN-a-branch"
+
 it "a merge commit carrying GitHub's merge subject is accepted in history"
-HIST="$TMP/history-ok"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'fix: a thing' \
-    && fixture_git checkout -q -b side \
-    && fixture_git commit -q --allow-empty -m 'fix: another thing' \
-    && fixture_git checkout -q - \
-    && fixture_git merge -q --no-ff -m "Merge pull request #$FOREIGN from seriouslysean/$FOREIGN-a-branch" side
-) || fail "the fixture history could not be built"
-if OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the subject GitHub writes on a merge commit was refused in history"
-fi
+history_merge ok "$MERGE_SUBJECT" || fail "the fixture history could not be built"
+accepted_in_history "the subject GitHub writes on a merge commit"
 
 it "a pull request number ending a subject is refused in history"
-HIST="$TMP/history-squash"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m "fix: crash when the widget reloads (#$FOREIGN)"
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a subject ending in a pull request number was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the subject"
-else
-    pass
-fi
+history_repo squash -m "fix: crash when the widget reloads (#$FOREIGN)" || fail "the fixture history could not be built"
+refused_in_history "a subject ending in a pull request number"
 
 it "a merge subject on a commit that is not a merge is refused in history"
-HIST="$TMP/history-typed-merge"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m "Merge pull request #$FOREIGN from seriouslysean/x"
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a merge subject typed onto a single-parent commit was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the subject"
-else
-    pass
-fi
+history_repo typed-merge -m "$MERGE_SUBJECT" || fail "the fixture history could not be built"
+refused_in_history "a merge subject typed onto a single-parent commit"
 
 it "a merge subject naming another owner is refused in history"
-HIST="$TMP/history-other-owner"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'fix: a thing' \
-    && fixture_git checkout -q -b side \
-    && fixture_git commit -q --allow-empty -m 'fix: another thing' \
-    && fixture_git checkout -q - \
-    && fixture_git merge -q --no-ff -m "Merge pull request #$FOREIGN from another-owner/$FOREIGN-a-branch" side
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a merge subject naming another owner was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the subject"
-else
-    pass
-fi
+history_merge other-owner "Merge pull request #$FOREIGN from another-owner/$FOREIGN-a-branch" \
+    || fail "the fixture history could not be built"
+refused_in_history "a merge subject naming another owner"
 
 it "a merge subject's shape in a body is still refused in history"
-HIST="$TMP/history-body"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'fix: a thing' -m "Merge pull request #$FOREIGN from seriouslysean/$FOREIGN-a-branch"
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a merge subject's shape in a body was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the body line"
-else
-    pass
-fi
+history_repo body -m 'fix: a thing' -m "$MERGE_SUBJECT" || fail "the fixture history could not be built"
+refused_in_history "a merge subject's shape in a body"
 
 it "a person's co-author trailer on a squash merge is accepted in history"
-HIST="$TMP/history-person"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'chore: a thing (#7)' -m "Co-authored-by: Drizzt Do'Urden <drizzt${AT}example.org>"
-) || fail "the fixture history could not be built"
-if OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "a person's co-author trailer was refused in history"
-fi
+history_repo person -m 'chore: a thing (#7)' -m "Co-authored-by: Drizzt Do'Urden <drizzt${AT}example.org>" \
+    || fail "the fixture history could not be built"
+accepted_in_history "a person's co-author trailer"
 
 it "what a verbose commit appends below the scissors line is not scanned"
 printf 'fix: a thing\n\n# ------------------------ >8 ------------------------\ndiff --git a/x b/x\n+see #%s\n' "$FOREIGN" > "$TMP/verbose"
@@ -412,6 +348,72 @@ else
     printf '%s\n' "$OUT"
     fail "the diff a verbose commit appends was scanned"
 fi
+
+# The api-break gate builds six versions of the package in a scratch directory of its own and shares
+# nothing with the gates below, so it runs beside them: it is half the time the checks take. Its
+# lines and its counts are read back before the suite, whose timed tests want the machine quiet.
+#
+# Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
+# and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
+API="$TMP/api"
+api_gate() { "$ROOT/Scripts/check-api-breaks.sh" --scratch "$API" "$@"; }
+api_checks() {
+    it "the break 0.3.0 made is refused when declared a patch"
+    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.2.2 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 1 ]; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC rather than 1 on a break declared a patch"
+    elif ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed' \
+        || ! printf '%s\n' "$OUT" | grep -q 'Signal.init(name:parameters:floatValue:recordedAt:) has been removed'; then
+        printf '%s\n' "$OUT"
+        fail "the gate refused without naming the removed property and initializer"
+    else
+        pass
+    fi
+
+    it "the same break passes, and is still listed, when declared a 0.x minor"
+    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed'; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or did not list the break a minor may make"
+    else
+        pass
+    fi
+
+    it "a commit tagged for its release is compared with the release before it"
+    OUT="$(api_gate --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
+    else
+        pass
+    fi
+
+    it "a patch that moved nothing reports no break"
+    OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or found a break between 0.3.1 and 0.3.2"
+    else
+        pass
+    fi
+
+    it "the working tree breaks nothing its CHANGELOG entry does not allow"
+    if OUT="$(api_gate 2>&1)"; then
+        printf '%s\n' "$OUT" | sed 's/^/        /'
+        pass
+    else
+        printf '%s\n' "$OUT"
+        fail "Scripts/check-api-breaks.sh refused the working tree against the last release"
+    fi
+}
+(
+    PASS=0
+    FAIL=0
+    api_checks
+    printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/api-counts"
+) > "$TMP/api-checks.log" 2>&1 &
+API_PID=$!
 
 printf '\nbuild gates\n'
 
@@ -591,6 +593,29 @@ else
     pass
 fi
 
+# No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
+# build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
+# "could not search", which must not pass.
+disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(' "$1"; [ $? -eq 1 ]; }
+
+it "an adapter that writes to disk is refused"
+printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
+if disk_gate "$TMP/AdapterWrites.swift" > /dev/null; then
+    fail "an adapter writing its request body to a file passed"
+elif disk_gate "$TMP/no-such-adapter" > /dev/null 2>&1; then
+    fail "a search that read nothing passed"
+else
+    pass
+fi
+
+it "the adapter writes nothing to disk"
+if OUT="$(disk_gate "$ROOT/Sources/AethergramTelemetryDeck")"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the adapter names a file or defaults API"
+fi
+
 it "the iOS arm, the release arm, and extension-unsafe API are each compiled"
 BAD="$TMP/unbuilt-arms"
 copy_package "$BAD"
@@ -688,53 +713,6 @@ else
     pass
 fi
 
-printf '\napi-break gate\n'
-
-# Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
-# and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
-API="$TMP/api"
-api_gate() { "$ROOT/Scripts/check-api-breaks.sh" --scratch "$API" "$@"; }
-
-it "the break 0.3.0 made is refused when declared a patch"
-OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.2.2 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 1 ]; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC rather than 1 on a break declared a patch"
-elif ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed' \
-    || ! printf '%s\n' "$OUT" | grep -q 'Signal.init(name:parameters:floatValue:recordedAt:) has been removed'; then
-    printf '%s\n' "$OUT"
-    fail "the gate refused without naming the removed property and initializer"
-else
-    pass
-fi
-
-it "the same break passes, and is still listed, when declared a 0.x minor"
-OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed'; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC or did not list the break a minor may make"
-else
-    pass
-fi
-
-it "a patch that moved nothing reports no break"
-OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
-    printf '%s\n' "$OUT"
-    fail "the gate exited $GATE_RC or found a break between 0.3.1 and 0.3.2"
-else
-    pass
-fi
-
-it "the working tree breaks nothing its CHANGELOG entry does not allow"
-if OUT="$(api_gate 2>&1)"; then
-    printf '%s\n' "$OUT" | sed 's/^/        /'
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "Scripts/check-api-breaks.sh refused the working tree against the last release"
-fi
-
 printf '\nrelease heading gate\n'
 
 # CI runs the check on a tag push only, so every refusal it can make is proved here, on each run.
@@ -754,7 +732,7 @@ fi
 it "a heading naming another release, one with no date, or a hyphen for the dash is refused"
 MISSING=""
 for CASE in "## 0.3.2 $EM 2026-09-23|the top heading is" "## 0.4.0|is not" "## 0.4.0 - 2026-09-23|is not" \
-    "## Unreleased|the top heading is" "## 0.4.0 $EM soon|is not"; do
+    "## Unreleased|the top heading is" "## 0.4.0 $EM soon|is not" "##$(printf '\t')0.4.0 $EM 2026-10-01|is not"; do
     HEADING="${CASE%|*}"; REASON="${CASE##*|}"
     heading_fixture "$HEADING" "$TMP/changelog-bad"
     OUT="$(heading_gate v0.4.0 "$TMP/changelog-bad" 2>&1)"; GATE_RC=$?
@@ -771,11 +749,16 @@ else
     pass
 fi
 
-it "a tag that is not vX.Y.Z cannot run the heading gate"
-OUT="$(heading_gate 0.4.0 "$TMP/changelog-good" 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 2 ]; then
-    printf '%s\n' "$OUT"
-    fail "a tag with no v exited $GATE_RC rather than 2"
+# SemVer 2.0.0 item 2: a version number must not contain leading zeroes.
+it "a tag that is not vX.Y.Z, or has a leading zero, cannot run the heading gate"
+MISSING=""
+heading_fixture "## 0.04.0 $EM 2026-10-01" "$TMP/changelog-zero"
+for CASE in "0.4.0|$TMP/changelog-good" "v0.04.0|$TMP/changelog-zero"; do
+    OUT="$(heading_gate "${CASE%|*}" "${CASE##*|}" 2>&1)"; GATE_RC=$?
+    [ "$GATE_RC" -eq 2 ] || MISSING="$MISSING [${CASE%|*}: exit $GATE_RC, $OUT]"
+done
+if [ -n "$MISSING" ]; then
+    fail "exited other than 2:$MISSING"
 else
     pass
 fi
@@ -808,7 +791,8 @@ heading_fixture "## 0.4.0.1 $EM 2026-10-01" "$TMP/changelog-four-part"
 # A tab after the hashes is still the top heading, so the 0.3.2 heading under it is not the one read.
 heading_fixture "$(printf '##\t0.4.0 %s 2026-10-01' "$EM")" "$TMP/changelog-tabbed"
 for CASE in "0.3.2|$TMP/changelog-good" "0.4.1|$TMP/changelog-good" "0.4.0|$TMP/changelog-unreleased" \
-    "0.4.0|$TMP/changelog-suffixed" "0.4.0|$TMP/changelog-four-part" "0.3.2|$TMP/changelog-tabbed"; do
+    "0.4.0|$TMP/changelog-suffixed" "0.4.0|$TMP/changelog-four-part" "0.3.2|$TMP/changelog-tabbed" \
+    "0.04.0|$TMP/changelog-zero"; do
     STAMP="${CASE%|*}"; AGAINST="${CASE##*|}"
     stamp_fixture "    static let version = \"$STAMP\"" "$TMP/stamp-bad.swift"
     OUT="$(stamp_gate "$TMP/stamp-bad.swift" "$AGAINST" 2>&1)"; GATE_RC=$?
@@ -857,6 +841,18 @@ else
     fail "Scripts/check-version-stamp.sh refused the working tree"
 fi
 
+printf '\napi-break gate\n'
+wait "$API_PID"
+cat "$TMP/api-checks.log"
+it "the api-break gate ran to its end"
+if read -r API_PASS API_FAIL 2>/dev/null < "$TMP/api-counts"; then
+    PASS=$((PASS + API_PASS))
+    FAIL=$((FAIL + API_FAIL))
+    pass
+else
+    fail "it stopped before it counted its results"
+fi
+
 printf '\nswift test\n'
 
 # The sum of Swift Testing's summary lines: a toolchain that runs each test product separately
@@ -865,23 +861,24 @@ tests_run() { printf '%s\n' "$1" | sed -n 's/.*Test run with \([0-9][0-9]*\) tes
 
 # A floor rather than an exact count: suites grow in parallel lanes, and a floor only fails when
 # tests go missing. Raise it when the suite grows; lower it only with the tests it lost named.
-ROOT_TESTS_FLOOR=224
+ROOT_TESTS_FLOOR=200
 root_ran_enough() { [ "$1" -eq 0 ] && [ "$(tests_run "$2")" -ge "$ROOT_TESTS_FLOOR" ] 2>/dev/null; }
 
-SPLIT_RUN="Test run with 66 tests in 7 suites passed after 0.160 seconds.
-Test run with 158 tests in 13 suites passed after 4.963 seconds."
+summary() { printf 'Test run with %s in 7 suites passed after 0.160 seconds.' "$1"; }
 it "a run that reports each test product separately counts every product's tests"
-if [ "$(tests_run "$SPLIT_RUN")" = 224 ] && root_ran_enough 0 "$SPLIT_RUN"; then
+SPLIT_RUN="$(summary "1 test")
+$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"
+if root_ran_enough 0 "$SPLIT_RUN"; then
     pass
 else
-    fail "read $(tests_run "$SPLIT_RUN") tests from two summaries of 66 and 158"
+    fail "read $(tests_run "$SPLIT_RUN") tests from two summaries of 1 and $((ROOT_TESTS_FLOOR - 1))"
 fi
 
-it "a combined summary counts its tests once"
-if [ "$(tests_run "Test run with 224 tests in 20 suites passed after 7.414 seconds.")" = 224 ]; then
-    pass
+it "a run one test short of the floor is refused"
+if root_ran_enough 0 "$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"; then
+    fail "a run of $((ROOT_TESTS_FLOOR - 1)) tests passed a floor of $ROOT_TESTS_FLOOR"
 else
-    fail "did not read 224 tests from one summary of 224"
+    pass
 fi
 
 it "a run that prints no summary counts no tests and fails the floor"

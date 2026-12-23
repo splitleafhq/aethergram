@@ -43,9 +43,8 @@ jobs:
       # is the manifest's floor, so the Xcode that provides it is part of what CI proves.
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
-      # Full history: the leak scan reads the commits between the event's two ends, and a
-      # shallow (depth-1) checkout would hold neither. The api-break gate needs the release
-      # tags it compares against, which a full-history checkout also fetches.
+      # Full history: the api-break gate builds the release tags it compares, and several gates
+      # are proved on files as those releases had them. A shallow (depth-1) checkout holds neither.
       # A tag can be moved to other code after review; a commit SHA cannot.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

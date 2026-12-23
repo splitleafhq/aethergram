@@ -15,7 +15,7 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
         case replace
         case remove
         case overwrite
-        case markerReachable
+        case findMarker
         case writeMarker
         case removeMarker
         case createDirectory
@@ -23,7 +23,7 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
         /// Whether the call can change what is on disk.
         var writes: Bool {
             switch self {
-            case .read, .markerReachable: false
+            case .read, .findMarker: false
             default: true
             }
         }
@@ -68,9 +68,9 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
         try real.overwriteInPlace(data, at: url)
     }
 
-    func markerReachable(_ url: URL) throws -> Bool {
-        try enter(.markerReachable)
-        return try real.markerReachable(url)
+    func findMarker(_ url: URL) throws {
+        try enter(.findMarker)
+        try real.findMarker(url)
     }
 
     func writeMarker(_ url: URL) throws {

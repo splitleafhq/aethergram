@@ -137,10 +137,4 @@ public struct AethergramConfiguration: Sendable {
     /// made a `Duration`. This sits nearly four orders of magnitude below the
     /// first and some thirty million years past any schedule.
     static let maximumInterval: TimeInterval = 1e15
-
-    /// `queueLimit`'s default, and the bound on what a file store carries for
-    /// the next process until a recorder hands it its own. Read off the
-    /// initializer rather than named in it, so the two cannot drift and the
-    /// public signature shows a value rather than an internal name.
-    static let defaultQueueLimit = AethergramConfiguration(logSubsystem: "").queueLimit
 }

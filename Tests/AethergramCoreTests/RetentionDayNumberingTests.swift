@@ -87,21 +87,6 @@ struct RetentionDayNumberingTests {
         #expect(reloaded.distinctDaysUsed == ["2026-09-01", "2026-09-23", "2026-09-24"])
     }
 
-    /// The recorder emits parameters from the loaded record before any session
-    /// start rewrites it, so the payload must not wait for the rewrite.
-    @Test("A record written in Buddhist numbering reports Gregorian days before its next session")
-    func legacyBuddhistRecordReportsGregorianDays() throws {
-        let calendar = Self.calendar(.buddhist)
-        let legacy = try Self.decodeLegacy(firstSessionDay: "2569-06-01", distinctDaysUsed: ["2569-06-01", "2569-09-20"])
-        let today = try testDate(year: 2026, month: 9, day: 23)
-
-        let loaded = RetentionCounters.convertingDaysToGregorian(in: legacy, at: today, calendar: calendar)
-        let parameters = RetentionCounters.parameters(from: loaded, at: today, calendar: calendar)
-
-        #expect(parameters[PayloadKey.acquisitionFirstSessionDate] == "2026-06-01")
-        #expect(parameters[PayloadKey.retentionDistinctDaysUsedLastMonth] == "1")
-    }
-
     /// Each calendar's own numbering, produced the way the old formatter
     /// produced it, reads back as the Gregorian day it named. The Japanese
     /// case includes a Heisei day, which carries no era in its string.
@@ -155,27 +140,6 @@ struct RetentionDayNumberingTests {
 
         #expect(loaded.firstSessionDay == "2026-09-01")
         #expect(loaded.distinctDaysUsed == ["2026-09-01", "2026-09-20"])
-    }
-
-    /// A host that stores its own shape and rebuilds the record through the
-    /// public initializer hands back legacy strings nothing marks as
-    /// unconverted. Keeping them keeps a 2569 acquisition day and appends
-    /// today beside its own Buddhist spelling.
-    @Test("A legacy record rebuilt through the public initializer is still converted")
-    func legacyRecordRebuiltByTheHostIsConverted() throws {
-        let calendar = Self.calendar(.buddhist)
-        let rebuilt = RetentionRecord(
-            firstSessionDay: "2569-09-01",
-            totalSessionsCount: 3,
-            distinctDaysUsed: ["2569-09-01", "2569-09-23"]
-        )
-        let today = try testDate(year: 2026, month: 9, day: 23)
-
-        let loaded = RetentionCounters.convertingDaysToGregorian(in: rebuilt, at: today, calendar: calendar)
-        let started = RetentionCounters.recordingSessionStart(in: loaded, at: today, calendar: calendar)
-
-        #expect(started.firstSessionDay == "2026-09-01")
-        #expect(started.distinctDaysUsed == ["2026-09-01", "2026-09-23"])
     }
 
     /// A string that names no day in the window under any reading is not a
@@ -265,7 +229,7 @@ struct RetentionDayNumberingTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         fixture.recorder.beginSession()
 
         let signal = try #require(fixture.transport.sentSignals.first)

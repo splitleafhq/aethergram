@@ -16,7 +16,7 @@ why the adapter carries a canonical-to-vendor wire-name table rather than renami
 ## Phase 1: add the package, emit nothing
 
 ```swift
-.package(url: "https://github.com/seriouslysean/aethergram", from: "2.1.1")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.0")
 ```
 
 Depend on a release tag, never on `main`. `from:` takes every release below the next major; pin
@@ -44,7 +44,10 @@ choose by who can erase it:
 
 Conform `SignalQueueStorage` yourself only if a file is wrong for you. `Signal`'s `Codable` form is
 not API, so a conformance that stores signals encoded must treat a decode failure as an empty
-queue, as `FileSignalQueueStorage` does.
+queue, as `FileSignalQueueStorage` does. Throw from `load()` only for a queue that may be there and
+cannot be read now: the recorder leaves it alone and asks again. A conformance that wraps another
+passes that failure on. Returning an empty queue for it has the next write replace what could not be
+read.
 
 **Where the retention counters live.** Conform `RetentionStore` over storage your existing data-reset
 path already clears. This is the point of the protocol: counters kept somewhere a reset cannot
@@ -64,8 +67,10 @@ and build channel, keeping only whatever fields you added. `sdk.name`, `sdk.vers
 `sdk.nameAndVersion` are not part of that default — the recorder stamps them on every signal
 itself, independently of `environmentProvider`, so no override, merged or not, can drop them.
 `sdk.version` is the package's release version, so from 2.1.0 on it changes each time you take a
-new release. A parameter passed to `record` still wins a key collision over any of this, including
-`sdk.name`; naming it there is the caller's decision, not one the package catches.
+new release. The hour, the weekday, and the day counts are the recorder's too, and follow the device
+when its time zone changes; pass `calendar:` to hold them to one calendar. A parameter passed to
+`record` still wins a key collision over any of this, including `sdk.name`; naming it there is the
+caller's decision, not one the package catches.
 
 **Where the seams run.** Every seam but the transport and the queue's writes is called with the
 recorder's lock held:
@@ -75,7 +80,7 @@ recorder's lock held:
 | `clientUserProvider` | The drain's, a utility-priority task | Yes |
 | `environmentProvider` | Whichever thread makes the first permitted record after a grant | Yes |
 | `RetentionStore` | Whichever thread calls `record`, `beginSession`, `endSession`, `updateConsent`, `reset`, or `resetClosingCollection` | Yes |
-| `SignalQueueStorage.load()` | The thread that makes the recorder's first grant, and never after an erase: a decline, `reset()`, or `resetClosingCollection` marks the queue read | Yes |
+| `SignalQueueStorage.load()` | The thread that makes the recorder's first grant. One that throws is called again by the next grant, record, flush, or send, on that thread. Never after one returns, or after an erase: a decline, `reset()`, or `resetClosingCollection` | Yes |
 | `SignalQueueStorage.persist` and `purge` | The recorder's serial writer queue | No; `flush()`, `flushAndWait()`, `reset()`, `resetClosingCollection`, and a decline wait on that queue |
 | `SignalTransport.send` | The drain's | No |
 
@@ -121,7 +126,7 @@ return, and lengthens the wait by at most one store call.
 |---|---|
 | `flush()` | Every queue write submitted before it has been attempted; one the store skips or fails still ends the wait. It does not wait for the send. |
 | `flushAndWait()` | One delivery pass has finished, then every queue write submitted by then, the pass's removal included, has been attempted. It suspends rather than blocks. It starts no pass, and waits only for the writes, when a retry is owed, consent is not granted, or collection is closed for a reset. Cancelling the caller returns it promptly, without the promise that the writes were attempted. |
-| `updateConsent(.granted)` | On the recorder's first grant, the queue a killed process left has been read and decoded, on the calling thread under the recorder's lock. A full queue at the default `queueLimit` of 1,000 measured about 38 ms on a simulator. |
+| `updateConsent(.granted)` | On the recorder's first grant, the queue a killed process left has been read and decoded, or could not be read, on the calling thread under the recorder's lock. A full queue at the default `queueLimit` of 1,000 measured about 38 ms on a simulator. |
 | `updateConsent` with anything but `.granted` | The erase has reached the queue store and the retention store. |
 | `reset()` | The same. |
 | `resetClosingCollection(during:)` | The same, then the closure has returned. |

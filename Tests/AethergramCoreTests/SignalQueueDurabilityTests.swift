@@ -39,7 +39,7 @@ struct SignalQueueDurabilityTests {
         let revived = makeFixture(directory: directory, now: steppingClock(from: revivedStart))
         revived.recorder.updateConsent(.granted)
         revived.recorder.record("new.c")
-        await revived.recorder.drain()
+        await revived.recorder.flushAndWait()
         await revived.recorder.writer.awaitPendingWrites()
 
         #expect(deadTransport.sendCount == 0)
@@ -76,7 +76,7 @@ struct SignalQueueDurabilityTests {
         revived.recorder.updateConsent(.granted)
         revived.recorder.beginSession()
         revived.recorder.record("new")
-        await revived.recorder.drain()
+        await revived.recorder.flushAndWait()
 
         // One batch, so a session stamped at send time would hand both signals
         // the identifier the second process opened.
@@ -101,7 +101,7 @@ struct SignalQueueDurabilityTests {
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
         fixture.recorder.record("beta")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         // One attempt, then the loop stops rather than spinning on a
         // transport that just refused.
@@ -137,7 +137,7 @@ struct SignalQueueDurabilityTests {
         fixture.recorder.record("alpha")
         #expect(fixture.storage.fileExists)
 
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(transport.sentSignalNames == ["alpha"])
         #expect(fixture.storage.signalsOnDisk.isEmpty)
@@ -198,15 +198,14 @@ struct SignalQueueDurabilityTests {
         }
 
         #expect(fixture.storage.signalsOnDisk.map(\.name) == ["signal.2", "signal.3", "signal.4"])
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sentSignalNames == ["signal.2", "signal.3", "signal.4"])
     }
 
-    /// A queue file written under a higher limit, or by a store that carried
-    /// a rescued queue ahead of its snapshot, can hold more than the cap now
+    /// A queue file written under a higher limit can hold more than the cap now
     /// in force. The restore trims it oldest-first and writes the trimmed
     /// queue back before anything is sent. The removal after a delivered batch
-    /// counts evictions since its claim, so it must take exactly the batch —
+    /// counts what is still in flight, so it must take exactly the batch —
     /// resending the oldest survivor or dropping the newest are the failures.
     @Test("A restored queue past the cap loses its oldest, and a delivery after removes only what it sent")
     func restoredQueuePastTheCapLosesItsOldest() async throws {
@@ -233,7 +232,7 @@ struct SignalQueueDurabilityTests {
         transport.duringFirstSend = { onDiskDuringFirstSend.names = storage.signalsOnDisk.map(\.name) }
 
         recorder.updateConsent(.granted)
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         #expect(onDiskDuringFirstSend.names == ["old.2", "old.3", "old.4"])
         #expect(transport.batches.map { $0.signals.map(\.name) } == [["old.2", "old.3"], ["old.4"]])
@@ -244,8 +243,8 @@ struct SignalQueueDurabilityTests {
     /// queue no longer starts with the batch in flight. Part of that batch is
     /// still there and part of it is gone, and no comparison of the signals
     /// themselves can say which: the clock is the host's and need not advance,
-    /// so two signals recorded alike are equal. Only a count of what was
-    /// evicted since the claim tells them apart.
+    /// so two signals recorded alike are equal. Only a count of what is still
+    /// in flight tells them apart.
     ///
     /// Every signal here is deliberately equal to every other, and three sends
     /// is the only correct total: two says the mid-send record was dropped
@@ -279,7 +278,7 @@ struct SignalQueueDurabilityTests {
         // Takes the queue one past its cap while the batch above is in flight,
         // so the eviction drops a signal that batch already carried.
         transport.duringFirstSend = { recorder.record("x") }
-        await recorder.drain()
+        await recorder.flushAndWait()
 
         let sent = transport.sentSignals
         #expect(sent.count == 3)
@@ -361,7 +360,7 @@ struct SignalQueueDurabilityTests {
 
         let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
 
-        #expect(storage.load().isEmpty)
+        #expect(try storage.load().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 
@@ -383,7 +382,7 @@ struct SignalQueueDurabilityTests {
 
         let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
 
-        #expect(storage.load().isEmpty)
+        #expect(try storage.load().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
         // The control: the same object with the session key present decodes.
@@ -392,7 +391,7 @@ struct SignalQueueDurabilityTests {
         // one this test is about.
         try Data("[{\(fields),\"sessionID\":\"session-a\"}]".utf8).write(to: fileURL)
 
-        #expect(storage.load().map(\.sessionID) == ["session-a"])
+        #expect(try storage.load().map(\.sessionID) == ["session-a"])
     }
 
     /// The recorder recovers from the same corruption rather than wedging: a
@@ -408,191 +407,22 @@ struct SignalQueueDurabilityTests {
         let fixture = makeFixture(directory: directory, now: steppingClock(from: start))
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == ["alpha"])
     }
 
-    /// `removeItem` can fail while the file it targets is still writable — a
-    /// directory that refuses deletion but not writes to what it already
-    /// holds. `purge()` must still leave nothing to restore: a fresh store
-    /// over the same file, opened later under a new grant, must not find
-    /// signals recorded before the purge that was supposed to erase them.
-    @Test(
-        "A purge that cannot remove the file still reads back empty under a later grant",
-        .enabled(if: getuid() != 0, "root bypasses the permission that makes removal fail")
-    )
-    func purgeOverwritesWhenRemovalFailsSoDeclinedSignalsNeverReturn() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "declined.a", sessionID: "declined-session", recordedAt: signalDate)])
-        #expect(!storage.load().isEmpty)
-
-        let originalPermissions = try FileManager.default
-            .attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int ?? 0o755
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
-        // The temp-directory trait removes this tree on teardown, which needs
-        // write access back on the directory itself.
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: originalPermissions],
-                ofItemAtPath: directory.path
-            )
-        }
-
-        storage.purge()
-
-        // Removal was refused, so the file is still there — proves the
-        // overwrite fallback ran rather than a deletion nobody blocked.
-        #expect(try Data(contentsOf: fileURL) == Data("[]".utf8))
-        let revived = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(revived.load().isEmpty)
-    }
-
-    /// A read that failed is not a queue that is wrong, and the two arrive at
-    /// the same `catch`. A file that cannot be decoded will never decode, so
-    /// dropping it is the only way forward; a file that cannot be read *now* —
-    /// a protected file while the device is locked, a container the process
-    /// cannot reach for a moment — is a queue that is still good, and purging
-    /// it destroys signals nothing was ever wrong with.
-    ///
-    /// The write that follows is the other half. The queue this instance
-    /// handed back does not hold what it could not read, so persisting it over
-    /// the file would finish what the purge was stopped from doing.
-    @Test(
-        "A queue file that cannot be read survives the load and the write after it",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func unreadableQueueFileIsPreservedRatherThanPurged() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-        #expect(!storage.load().isEmpty)
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        }
-
-        #expect(storage.load().isEmpty)
-        #expect(FileManager.default.fileExists(atPath: fileURL.path))
-
-        storage.persist([Signal(name: "later.b", sessionID: "session-b", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        let readable = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(readable.load().map(\.name) == ["pending.a"])
-    }
-
-    /// The recorder reads the queue once per grant, so a read that fails is
-    /// never asked again by the process that made it. Holding the writes off
-    /// the file until then holds them off for the rest of the process: every
-    /// signal it records has nothing on disk to survive a kill, long after the
-    /// file became readable again.
-    ///
-    /// The write is what finds out. Once the file reads, what it held goes
-    /// ahead of the snapshot, because the recorder never saw it and the next
-    /// process is the only one that can send it.
-    @Test(
-        "A queue file that becomes readable again takes the writes, and keeps what it held",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func queueFileReadableAgainTakesTheWritesAndKeepsWhatItHeld() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        }
-        #expect(storage.load().isEmpty)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-
-        storage.persist([Signal(name: "later.b", sessionID: "session-b", recordedAt: signalDate)])
-
-        let next = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(next.load().map(\.name) == ["pending.a", "later.b"])
-    }
-
-    /// What a late read rescued belongs to no snapshot, so a snapshot cannot
-    /// empty it: the recorder's "everything delivered" is about what it holds,
-    /// and it never held these. Only an erase reaches them.
-    @Test(
-        "An empty snapshot keeps what a late read rescued, and an erase does not",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func emptySnapshotKeepsWhatALateReadRescued() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        }
-        #expect(storage.load().isEmpty)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-
-        storage.persist([Signal(name: "later.b", sessionID: "session-b", recordedAt: signalDate)])
-        storage.persist([])
-        let afterDelivery = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(afterDelivery.load().map(\.name) == ["pending.a"])
-
-        storage.purge()
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
-        storage.persist([Signal(name: "granted.c", sessionID: "session-c", recordedAt: signalDate)])
-        let afterErase = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(afterErase.load().map(\.name) == ["granted.c"])
-    }
-
     /// The one purge failure the overwrite fallback cannot reach: a file the
     /// filesystem refuses to delete *and* to write over. The bytes stay, and
-    /// the recorder's refusal to re-read them lasts exactly as long as its own
-    /// process — so the next one, under a later grant, restores signals a
-    /// decline was supposed to have ended. docs/SECURITY.md names that outcome in
-    /// scope, so what the store cannot delete it has to leave marked.
-    @Test(
-        "A purge that can neither delete nor overwrite still restores nothing later",
-        .enabled(if: getuid() != 0, "root writes a file the immutable flag refuses")
-    )
-    func purgeThatCannotTouchTheFileStillRestoresNothing() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "declined.a", sessionID: "declined-session", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: fileURL.path)
-        defer {
-            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
-        }
-
-        storage.purge()
-
-        // The fixture has to be the failure it claims. Both halves were
-        // refused, so the declined signals are still in the file — otherwise
-        // this passes for the ordinary reason and proves nothing.
-        #expect(try JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL)).count == 1)
-
-        // A fresh store is the next process, opened under a later grant.
-        let reborn = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(reborn.load().isEmpty)
-    }
-
+    /// the recorder's refusal to re-read them ends with its process, so the
+    /// store has to leave them marked for the next one. docs/SECURITY.md names
+    /// a restore past that mark in scope.
+    ///
     /// The mark is a debt, not a tombstone: it has to come off the moment the
     /// delete it stands in for lands, or the first unremovable file a store
     /// ever meets would end restoration for that directory forever.
     @Test(
-        "A mark left by a failed purge is settled by the delete that follows",
+        "A purge the filesystem refuses restores nothing later, and its mark goes with the delete that lands",
         .enabled(if: getuid() != 0, "root writes a file the immutable flag refuses")
     )
     func markLeftByAFailedPurgeIsSettledByTheNextDelete() throws {
@@ -602,11 +432,20 @@ struct SignalQueueDurabilityTests {
         let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
         storage.persist([Signal(name: "declined.a", sessionID: "declined-session", recordedAt: signalDate)])
         try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: fileURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
+        }
         storage.purge()
-        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
 
+        // The fixture has to be the failure it claims: both halves were
+        // refused, so the declined signals are still in the file.
+        #expect(try JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL)).count == 1)
+        let stillRefused = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
+        #expect(try stillRefused.load().isEmpty)
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
         let reborn = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(reborn.load().isEmpty)
+        #expect(try reborn.load().isEmpty)
         // Nothing at all left behind, named without naming a file the store
         // does not promise: the declined queue and the mark both went.
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
@@ -614,63 +453,7 @@ struct SignalQueueDurabilityTests {
         // And the directory is usable again rather than poisoned.
         reborn.persist([Signal(name: "granted.b", sessionID: "granted-session", recordedAt: signalDate)])
         let next = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(next.load().map(\.name) == ["granted.b"])
-    }
-
-    /// A purge is not consent: it runs on a decline at launch, before anything
-    /// was ever granted, so what it may leave behind is at most what was there.
-    /// A directory that refuses the delete but holds no queue has nothing for
-    /// the fallback to overwrite and nothing for a mark to stand in for.
-    @Test(
-        "A purge that cannot look inside the directory creates nothing there",
-        .enabled(if: getuid() != 0, "root reaches a directory whose permissions refuse everyone")
-    )
-    func purgeInARefusingDirectoryWithNoQueueCreatesNothing() throws {
-        let directory = try #require(TestTempDirectory.url)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-
-        let originalPermissions = try FileManager.default
-            .attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int ?? 0o755
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: directory.path)
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: originalPermissions],
-                ofItemAtPath: directory.path
-            )
-        }
-
-        storage.purge()
-
-        try FileManager.default.setAttributes(
-            [.posixPermissions: originalPermissions],
-            ofItemAtPath: directory.path
-        )
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
-    }
-
-    /// An erase outranks the read failure that suspended the writes: a decline
-    /// has to reach the file whether or not this instance could read it, and
-    /// the writes have to resume for whatever the next grant records.
-    @Test(
-        "An erase after an unreadable read still purges, and writing resumes",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func purgeAfterAnUnreadableReadClearsTheBlock() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-        #expect(storage.load().isEmpty)
-
-        storage.purge()
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
-
-        storage.persist([Signal(name: "later.b", sessionID: "session-b", recordedAt: signalDate)])
-        #expect(storage.load().map(\.name) == ["later.b"])
+        #expect(try next.load().map(\.name) == ["granted.b"])
     }
 
     /// The mark is best effort too — the same refusal that stops the delete and
@@ -712,184 +495,7 @@ struct SignalQueueDurabilityTests {
             == ["aethergram-signal-queue.json"])
         #expect(try !JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL)).isEmpty)
 
-        #expect(storage.load().isEmpty)
-    }
-
-    /// A directory the process cannot reach answers the question "is there a
-    /// queue file" with a no, which is the same answer as an empty container
-    /// and means the opposite thing. Asking the read instead is what tells
-    /// them apart, because only one of them comes back as a refusal.
-    @Test(
-        "A queue behind a directory that cannot be reached is not read as absent",
-        .enabled(if: getuid() != 0, "root reaches a directory whose permissions refuse everyone")
-    )
-    func queueBehindAnUnreachableDirectoryIsNotReadAsAbsent() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-
-        let originalPermissions = try FileManager.default
-            .attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int ?? 0o755
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: directory.path)
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: originalPermissions],
-                ofItemAtPath: directory.path
-            )
-        }
-
-        #expect(storage.load().isEmpty)
-
-        try FileManager.default.setAttributes(
-            [.posixPermissions: originalPermissions],
-            ofItemAtPath: directory.path
-        )
-        storage.persist([Signal(name: "later.b", sessionID: "session-b", recordedAt: signalDate)])
-
-        // The queue the unreachable directory hid is still first: read as
-        // absent, the write would have replaced it.
-        let readable = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(readable.load().map(\.name) == ["pending.a", "later.b"])
-    }
-
-    /// "Nobody could look for the mark" is not "there is no mark". Read as
-    /// one, an empty write into a directory out of reach goes ahead as a
-    /// purge, the purge is refused, and the refusal is remembered as an erase
-    /// owed — which the next load then collects from a queue nobody declined.
-    @Test(
-        "A mark nobody could look for is not read as no mark",
-        .enabled(if: getuid() != 0, "root reaches a directory whose permissions refuse everyone")
-    )
-    func markNobodyCouldLookForIsNotReadAsNoMark() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-            .persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-
-        let originalPermissions = try FileManager.default
-            .attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int ?? 0o755
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: directory.path)
-        defer {
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: originalPermissions],
-                ofItemAtPath: directory.path
-            )
-        }
-
-        storage.persist([])
-
-        try FileManager.default.setAttributes(
-            [.posixPermissions: originalPermissions],
-            ofItemAtPath: directory.path
-        )
-        #expect(storage.load().map(\.name) == ["pending.a"])
-    }
-
-    /// Suspending the writes is a state, not a verdict. A store that reads the
-    /// file successfully afterwards knows what is there, so the reason to hold
-    /// the writes off it is gone — and left standing it would cost the process
-    /// every write it had left.
-    @Test(
-        "A read that succeeds later lifts the suspension the failed one left",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func successfulReadLiftsTheSuspension() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        storage.persist([Signal(name: "pending.a", sessionID: "session-a", recordedAt: signalDate)])
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-        #expect(storage.load().isEmpty)
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-
-        #expect(storage.load().map(\.name) == ["pending.a"])
-
-        storage.persist([Signal(name: "later.b", sessionID: "session-b", recordedAt: signalDate)])
-        let readable = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-        #expect(readable.load().map(\.name) == ["later.b"])
-    }
-
-    /// A process whose load fails and whose later read succeeds writes what
-    /// the file held ahead of its own snapshot, so a run of such processes
-    /// adds a snapshot to the file each time and nothing trims it. What is
-    /// carried is bounded at the queue limit, oldest dropped first: here the
-    /// default, since no recorder has handed these stores one of its own.
-    @Test(
-        "A run of processes whose loads keep failing does not grow the queue file without bound",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func carriedSignalsStayBoundedAcrossFailedLoads() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let bound = AethergramConfiguration(logSubsystem: testLogSubsystem).queueLimit
-        let seeded = (0 ..< bound).map { Signal(name: "seeded.\($0)", sessionID: "session-a", recordedAt: signalDate) }
-        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(seeded)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        }
-
-        var largest = 0
-        for lifetime in 0 ..< 25 {
-            let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
-            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-            #expect(storage.load().isEmpty)
-            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-            storage.persist([Signal(name: "lifetime.\(lifetime)", sessionID: "session-b", recordedAt: signalDate)])
-            largest = try max(largest, JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL)).count)
-        }
-
-        let onDisk = try JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL))
-        #expect(largest <= bound + 1)
-        #expect(onDisk.last?.name == "lifetime.24")
-        #expect(!onDisk.contains { $0.name == "seeded.0" })
-    }
-
-    /// The bound on what a late read carries is the recorder's own limit, not
-    /// the default: a host that queues more than the default kept every
-    /// signal of a failed load for the next process under 0.3.1, and a bound
-    /// the store picked for itself would drop the oldest of them here.
-    @Test(
-        "A late read keeps everything a queue within the host's own limit held",
-        .enabled(if: getuid() != 0, "root reads a file whose permissions refuse everyone")
-    )
-    func lateReadKeepsAQueueWithinTheConfiguredLimit() throws {
-        let directory = try #require(TestTempDirectory.url)
-        let signalDate = try testDate(year: 2026, month: 1, day: 5)
-        let fileURL = directory.appendingPathComponent("aethergram-signal-queue.json")
-        let limit = 5000
-        let seeded = (0 ..< limit).map { Signal(name: "seeded.\($0)", sessionID: "session-a", recordedAt: signalDate) }
-        FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem).persist(seeded)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        }
-
-        let recorder = SignalRecorder(
-            configuration: testConfiguration(queueLimit: limit),
-            transport: SpyTransport(),
-            queueStorage: FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem),
-            retentionStore: SpyRetentionStore(),
-            clientUserProvider: { "client-user" },
-            environmentProvider: { [:] },
-            calendar: testCalendar,
-            now: fixedClock(at: signalDate)
-        )
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
-        recorder.updateConsent(.granted)
-        recorder.record("during.a")
-        recorder.writer.waitForPendingWrites()
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
-        recorder.record("after.b")
-        recorder.writer.waitForPendingWrites()
-
-        let onDisk = try JSONDecoder().decode([Signal].self, from: Data(contentsOf: fileURL))
-        #expect(onDisk.count == limit + 2)
-        #expect(onDisk.first?.name == "seeded.0")
-        #expect(onDisk.suffix(2).map(\.name) == ["during.a", "after.b"])
+        #expect(try storage.load().isEmpty)
     }
 }
 

@@ -23,7 +23,7 @@ and it is also what a second adapter costs: conform `SignalTransport`, change no
 ## Install
 
 ```swift
-.package(url: "https://github.com/seriouslysean/aethergram", from: "2.1.1")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.0")
 ```
 
 ```swift
@@ -106,6 +106,11 @@ between half that ceiling and the ceiling, so installs that failed together do n
 A full batch, a `flush()`, or a `flushAndWait()` still waits out a backoff owed. A permanent rejection drops the batch rather than
 retrying against an endpoint that will keep refusing. Past `queueLimit` the oldest signals are
 dropped, because the recent ones describe the version someone is actually running.
+
+Delivery is best effort and can repeat. A process killed after the server took a batch, and before
+the batch's removal reached disk, leaves it queued, and the next process sends it again. A signal can
+also never arrive: the server can reject it for good, it can be the oldest past `queueLimit`, and the
+process can be killed before the signal reaches disk or the server.
 
 Recording is synchronous and never throws. Queue persistence and transmission are deferred off the
 caller.

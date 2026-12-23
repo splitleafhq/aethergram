@@ -22,7 +22,7 @@ import Testing
 /// never called rather than called late. So the coverage splits three ways: the
 /// delay decision is pinned pool-free by
 /// `AethergramConfiguration.deliveryDelay`, the work a drain performs is pinned
-/// by driving `drain()` from the test's own task, and the latency of a
+/// by awaiting `flushAndWait()`, and the latency of a
 /// scheduled task is left to a runtime walk against a live host process.
 ///
 /// **What the scheduling tests do assert.** Whether a scheduled drain
@@ -56,9 +56,7 @@ struct DeliverySchedulingTests {
         // `flush()` asks for a drain at zero delay whatever the interval is, so
         // the schedule this asserts against is the hurried one.
         fixture.recorder.flush()
-        // Driving the drain directly is the stronger form of this
-        // assertion: even handed the work, a withheld answer sends nothing.
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         // The transport and the providers cannot see a drain that was
         // scheduled and then found the gate shut; this can.
@@ -98,7 +96,7 @@ struct DeliverySchedulingTests {
             now: steppingClock(from: start.addingTimeInterval(60))
         )
         reborn.recorder.updateConsent(.granted)
-        await reborn.recorder.drain()
+        await reborn.recorder.flushAndWait()
 
         #expect(reborn.transport.sentSignalNames == ["survivor"])
         #expect(reborn.storage.signalsOnDisk.isEmpty)
@@ -117,7 +115,7 @@ struct DeliverySchedulingTests {
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("Game.started")
         fixture.recorder.updateConsent(.declined)
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sendCount == 0)
         #expect(fixture.storage.signalsOnDisk.isEmpty)
@@ -198,7 +196,7 @@ struct DeliverySchedulingTests {
 
     /// A reset erases under the lock and leaves the drain slot for a cancel
     /// that happens after it, so between the two a record can enqueue under
-    /// the new generation, find the slot still taken, schedule nothing, and
+    /// the new session, find the slot still taken, schedule nothing, and
     /// then have its carrier cancelled out from under it. Nothing further is
     /// coming: the consumer's next record or flush is the only thing that
     /// would schedule another, and an extension that resigns first never makes
@@ -274,7 +272,7 @@ struct DeliverySchedulingTests {
             // Delivery is the only correct outcome, not one of two. The erase
             // is complete before the racer is released — clearing the
             // counters is the last thing it does — so this signal is always
-            // recorded under the generation that replaced the erased one, and
+            // recorded into the queue that replaced the erased one, and
             // nothing may drop it. Asserted against the transport rather than
             // against an empty queue file, because an erase leaves that too.
             await waitUntil(within: 3) { fixture.transport.sentSignalNames.contains("late") }
@@ -289,13 +287,13 @@ struct DeliverySchedulingTests {
 
     /// An erase cancels the drain it supersedes, but a cancelled send does not
     /// return the instant it is cancelled, and until it does that drain still
-    /// holds the claim. A flush after the erase finds the claim taken, sends
+    /// runs. A flush after the erase that found the slot still held would send
     /// nothing, and hands its slot to a restart a whole interval out — an hour
     /// here — so the first signal of the new grant waits on a request whose
     /// verdict the erase has already discarded.
     ///
     /// The other half is that the erased drain never sends again once it
-    /// unwinds: freeing the claim early must not buy a second sender.
+    /// unwinds: freeing the slot early must not buy a second sender.
     @Test(
         "A flush after an erase is not held behind the send the erase cancelled",
         arguments: ConsentEnforcementTests.Erasure.allCases
@@ -391,7 +389,7 @@ struct DeliverySchedulingTests {
         fixture.recorder.record("Game.started")
         // The failure is what arms the backoff: one doubling out, the next
         // attempt is owed two seconds from here.
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
         #expect(fixture.transport.sendCount == 1)
 
         fixture.recorder.flush()
@@ -403,9 +401,38 @@ struct DeliverySchedulingTests {
         #expect(fixture.transport.sendCount == 1)
     }
 
+    /// The host flushes on its own cadence, so one lands while a batch is out.
+    /// A second drain started then would send the same batch again, and the
+    /// dashboard would count every signal in it twice.
+    @Test("A flush while a batch is sending does not send it again")
+    func flushDuringASendDoesNotSendTheBatchAgain() async throws {
+        let directory = try #require(TestTempDirectory.url)
+        let transport = MidSendTransport()
+        let recorder = try SignalRecorder(
+            configuration: testConfiguration(),
+            transport: transport,
+            queueStorage: RecordingQueueStorage(directory: directory),
+            retentionStore: SpyRetentionStore(),
+            clientUserProvider: { "client-user" },
+            environmentProvider: { [:] },
+            calendar: testCalendar,
+            now: steppingClock(from: testDate(year: 2026, month: 3, day: 4))
+        )
+        transport.duringFirstSend = { recorder.flush() }
+        recorder.updateConsent(.granted)
+        recorder.record("Game.started")
+
+        await recorder.flushAndWait()
+        // Waits out a second drain, had the flush started one.
+        await recorder.flushAndWait()
+
+        #expect(transport.sentSignals.map(\.name) == ["Game.started"])
+    }
+
     /// The other half of that decision, so the fix cannot be "hurry nothing":
     /// with no retry owed, a flush still collapses the coalescing wait it
-    /// exists to collapse.
+    /// exists to collapse. A record does not: one that restarted the wait
+    /// would put delivery off for as long as the host keeps recording.
     @Test("A flush with no retry owed still hurries the coalescing wait")
     func flushWithNoRetryOwedStillHurriesTheWait() async throws {
         let directory = try #require(TestTempDirectory.url)
@@ -415,13 +442,15 @@ struct DeliverySchedulingTests {
             now: steppingClock(from: testDate(year: 2026, month: 3, day: 4))
         )
         fixture.recorder.updateConsent(.granted)
-        // An hour out, so nothing but the flush can deliver this.
+        // An hour out, so nothing but the flush can deliver these.
         fixture.recorder.record("Game.started")
+        fixture.recorder.record("Round.started")
+        #expect(fixture.recorder.drainsScheduled == 1)
         fixture.recorder.flush()
         await waitUntil { fixture.transport.sendCount == 1 }
         withExtendedLifetime(fixture.recorder) {}
 
-        #expect(fixture.transport.sentSignalNames == ["Game.started"])
+        #expect(fixture.transport.sentSignalNames == ["Game.started", "Round.started"])
     }
 
     /// A host that cannot resolve an identifier yet halts every drain before
@@ -472,35 +501,31 @@ struct DeliverySchedulingTests {
         #expect(transport.sendCount == 0)
     }
 
-    /// Installs that failed together must not come back together. A recorder
-    /// that owes the fixed ceiling owes it on every failure, so three
-    /// failures in a row each owing within a second of their ceiling is what
-    /// that recorder shows; a uniform draw does so about once in ten million
-    /// runs. Both paths that owe a retry: a refused send and a missing
-    /// identifier.
+    /// Installs that failed together must not come back together. Three
+    /// recorders that each owe within a second of the ceiling is what a fixed
+    /// retry shows; a uniform draw does so about once in a million runs. Both
+    /// paths that owe a retry: a refused send and a missing identifier.
     @Test("A retry after a failure is owed at a jittered draw, not the fixed ceiling", arguments: [true, false])
     func retryAfterAFailureIsJittered(identifierResolves: Bool) async throws {
         let directory = try #require(TestTempDirectory.url)
         let configuration = testConfiguration(transmitInterval: 100, maxBackoffInterval: 7200)
-        let recorder = try SignalRecorder(
-            configuration: configuration,
-            transport: SpyTransport(defaultOutcome: .retryable(reason: "offline")),
-            queueStorage: RecordingQueueStorage(directory: directory),
-            retentionStore: SpyRetentionStore(),
-            clientUserProvider: { identifierResolves ? "client-user" : nil },
-            environmentProvider: { [:] },
-            calendar: testCalendar,
-            now: steppingClock(from: testDate(year: 2026, month: 3, day: 4))
-        )
-        recorder.updateConsent(.granted)
-        recorder.record("Game.started")
+        let ceiling = configuration.backoffInterval(consecutiveFailures: 1)
 
         var nearTheCeiling = 0
-        for failures in 1 ... 3 {
-            await recorder.drain()
-            let ceiling = configuration.backoffInterval(consecutiveFailures: failures)
-            let owed = recorder.secondsUntilRetry
-            #expect(owed > max(100, ceiling / 2) - 5 && owed <= ceiling, "failures=\(failures)")
+        for install in 1 ... 3 {
+            let fixture = try makeFixture(
+                directory: directory.appendingPathComponent("install-\(install)"),
+                configuration: configuration,
+                transport: SpyTransport(defaultOutcome: .retryable(reason: "offline")),
+                clientUser: identifierResolves ? "client-user" : nil,
+                now: steppingClock(from: testDate(year: 2026, month: 3, day: 4))
+            )
+            fixture.recorder.updateConsent(.granted)
+            fixture.recorder.record("Game.started")
+            await fixture.recorder.flushAndWait()
+
+            let owed = fixture.recorder.secondsUntilRetry
+            #expect(owed > max(100, ceiling / 2) - 5 && owed <= ceiling)
             if owed > ceiling - 1 { nearTheCeiling += 1 }
         }
         #expect(nearTheCeiling < 3)

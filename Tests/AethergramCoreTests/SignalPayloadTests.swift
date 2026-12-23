@@ -8,20 +8,18 @@ import Testing
 /// parameters on top of all three.
 @Suite("Signal payload", .tempDirectory, .tags(.wireFormat))
 struct SignalPayloadTests {
-    /// A named case rather than a tuple: four booleans-and-a-path in positional
-    /// form is exactly the shape that gets silently transposed on edit.
+    /// A named case rather than a tuple: booleans and a path in positional form
+    /// is exactly the shape that gets silently transposed on edit.
     struct NonShippingBuild {
         static let all: [NonShippingBuild] = [
-            NonShippingBuild(isDebug: true, isSimulator: true, isMacOS: false, receipt: "/x/receipt"),
-            NonShippingBuild(isDebug: true, isSimulator: false, isMacOS: false, receipt: "/x/receipt"),
-            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receipt: "/x/receipt"),
-            NonShippingBuild(isDebug: false, isSimulator: true, isMacOS: false, receipt: "/x/sandboxReceipt"),
-            NonShippingBuild(isDebug: false, isSimulator: false, isMacOS: true, receipt: "/x/receipt")
+            NonShippingBuild(isDebug: true, isSimulator: true, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: true, isSimulator: false, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: false, isSimulator: true, receipt: "/x/receipt"),
+            NonShippingBuild(isDebug: false, isSimulator: true, receipt: "/x/sandboxReceipt")
         ]
 
         let isDebug: Bool
         let isSimulator: Bool
-        let isMacOS: Bool
         let receipt: String
     }
 
@@ -57,7 +55,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.recordedAt == saturday)
@@ -99,7 +97,7 @@ struct SignalPayloadTests {
                 PayloadKey.sdkName: "caller-wins"
             ]
         )
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.appVersion] == "caller-wins")
@@ -140,7 +138,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.sdkName] == "Aethergram")
@@ -156,7 +154,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.record("alpha")
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.calendarHourOfDay] == "9")
@@ -242,7 +240,7 @@ struct SignalPayloadTests {
         )
         fixture.recorder.recordError(id: "decode.failure")
         fixture.recorder.recordNewInstallDetected()
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         #expect(fixture.transport.sentSignalNames == [
             "prefix.thing.happened",
@@ -260,7 +258,7 @@ struct SignalPayloadTests {
 
         fixture.recorder.updateConsent(.granted)
         fixture.recorder.recordError(id: "decode.failure", parameters: ["stage": "restore"])
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.parameters[PayloadKey.errorID] == "decode.failure")
@@ -317,7 +315,7 @@ struct SignalPayloadTests {
                 price: 1200
             )
         )
-        await fixture.recorder.drain()
+        await fixture.recorder.flushAndWait()
 
         let signal = try #require(fixture.transport.sentSignals.first)
         #expect(signal.floatValue == 1200)
@@ -330,20 +328,17 @@ struct SignalPayloadTests {
     /// the name alone reported every simulator run as an App Store install.
     /// `runContext.channel` exists to separate real usage from ours, so that
     /// answer put a developer's own device inside every App Store filter.
-    /// Debug, simulator and macOS short-circuit both flags.
     @Test(
-        "Debug, simulator and macOS builds claim neither distribution channel",
+        "Debug and simulator builds claim neither distribution channel",
         arguments: NonShippingBuild.all
     )
     func developmentBuildsClaimNoChannel(build: NonShippingBuild) {
         let channel = EnvironmentSnapshot.buildChannel(
             isDebug: build.isDebug,
             isSimulator: build.isSimulator,
-            isMacOS: build.isMacOS,
             receipts: [URL(filePath: build.receipt)]
         )
-        #expect(channel.isTestFlight == false)
-        #expect(channel.isAppStore == false)
+        #expect(channel == .dev)
     }
 
     /// An installed build can be told where its receipt is while no file is
@@ -365,10 +360,9 @@ struct SignalPayloadTests {
         let channel = EnvironmentSnapshot.buildChannel(
             isDebug: false,
             isSimulator: false,
-            isMacOS: false,
             receipts: paths.map { URL(filePath: $0) }
         )
-        #expect(RunContextChannel(isTestFlight: channel.isTestFlight, isAppStore: channel.isAppStore) == expected)
+        #expect(channel == expected)
     }
 
     /// Either bundle may be the only one that names the receipt, so both are
@@ -480,6 +474,49 @@ struct SignalPayloadTests {
 
         #expect(snapshot.parameters[PayloadKey.userPreferenceLanguage] == expected)
         #expect(snapshot.parameters[PayloadKey.runContextLanguage] == "en")
+    }
+
+    /// A process can outlive a flight. Both instants are the same one, just
+    /// after midnight on Monday in New York and still Sunday in Los Angeles.
+    /// The process's default zone stands in for the device's: a change to
+    /// either replaces the calendar `Calendar.current` answers with. No other
+    /// test may read that calendar, which this moves for the whole process.
+    @Test("A recorder given no calendar follows a change of time zone")
+    func defaultCalendarFollowsTheTimeZone() async throws {
+        let directory = try #require(TestTempDirectory.url)
+        let transport = SpyTransport()
+        let retention = SpyRetentionStore()
+        let instant = try testDate(year: 2026, month: 12, day: 21, hour: 5)
+        let recorder = SignalRecorder(
+            configuration: testConfiguration(transmitInterval: 3600),
+            transport: transport,
+            queueStorage: RecordingQueueStorage(directory: directory),
+            retentionStore: retention,
+            clientUserProvider: { "client-user" },
+            environmentProvider: { [:] },
+            now: fixedClock(at: instant)
+        )
+        recorder.updateConsent(.granted)
+
+        do {
+            // Put back before the wait, so the change lasts for one synchronous stretch.
+            let original = NSTimeZone.default
+            defer { NSTimeZone.default = original }
+            for zone in ["America/New_York", "America/Los_Angeles", "America/New_York"] {
+                NSTimeZone.default = try #require(TimeZone(identifier: zone))
+                recorder.beginSession()
+                recorder.record("alpha")
+                recorder.endSession()
+            }
+        }
+        await recorder.flushAndWait()
+
+        let sent = transport.sentSignals.map(\.parameters)
+        #expect(sent.map { $0[PayloadKey.calendarHourOfDay] } == ["0", "21", "0"])
+        #expect(sent.map { $0[PayloadKey.calendarDayOfWeek] } == ["1", "7", "1"])
+        #expect(sent.map { $0[PayloadKey.calendarIsWeekend] } == ["false", "true", "false"])
+        #expect(retention.saved.last?.firstSessionDay == "2026-12-21")
+        #expect(retention.saved.last?.distinctDaysUsed == ["2026-12-21", "2026-12-20"])
     }
 
     @Test("Calendar parameters are the only clock-derived fields")

@@ -22,15 +22,6 @@ struct TelemetryDeckClientUserTests {
     /// `printf 'install-42' | shasum -a 256`
     static let digestOfInstall42 = "cd32fd434903ec100c9deb33b291ad7dddce4fd32e3a13e12d1a54bc5a68d517"
 
-    @Test("clientUser is the lowercase hex SHA256 of the identifier")
-    func clientUserIsHexDigest() throws {
-        let batch = TelemetryDeckFixture.batch(clientUser: "install-42")
-
-        let element = try #require(try TelemetryDeckFixture.elements(for: batch).first)
-
-        #expect(try TelemetryDeckFixture.string(element["clientUser"], "clientUser") == Self.digestOfInstall42)
-    }
-
     /// The default salt is empty, which is the SDK's default. Any other value
     /// would hash the same install to a different bucket and orphan its
     /// history, so the continuity claim is tested as `sha256(user)` alone.
@@ -63,15 +54,6 @@ struct TelemetryDeckClientUserTests {
         let hashed = try TelemetryDeckFixture.string(element["clientUser"], "clientUser")
         #expect(hashed == Self.digestOfABCPepper)
         #expect(hashed != Self.digestOfABC, "a non-empty salt must re-bucket, which is why the default stays empty")
-    }
-
-    @Test("The digest is 64 lowercase hex characters")
-    func digestShape() throws {
-        let element = try #require(try TelemetryDeckFixture.elements().first)
-
-        let hashed = try TelemetryDeckFixture.string(element["clientUser"], "clientUser")
-        #expect(hashed.count == 64)
-        #expect(hashed.allSatisfy { $0.isHexDigit && !$0.isUppercase })
     }
 
     @Test("The raw identifier never reaches the wire")

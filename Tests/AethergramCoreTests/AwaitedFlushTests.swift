@@ -1,5 +1,6 @@
 @testable import AethergramCore
 import Foundation
+import Synchronization
 import AethergramTestSupport
 import Testing
 
@@ -42,6 +43,36 @@ struct AwaitedFlushTests {
         #expect(storage.signals.isEmpty)
     }
 
+    /// A pass that had found the queue empty and not yet given its slot back
+    /// was joined by the next flush, which returned with its record waiting
+    /// out the coalescing interval. The window has no seam to hold, so four
+    /// callers race for it: with the slot given back in a section of its own,
+    /// fifteen runs of fifteen caught it.
+    @Test("An awaited flush never joins a pass that has already decided to stop")
+    func neverJoinsAPassThatIsStopping() async throws {
+        let transport = SentNamesTransport()
+        let recorder = try makeRecorder(transport: transport, storage: GatedQueueStorage())
+        recorder.updateConsent(.granted)
+
+        let unsent = await withTaskGroup(of: [String].self) { group in
+            for caller in 0 ..< 4 {
+                group.addTask {
+                    var unsent: [String] = []
+                    for index in 0 ..< 1000 {
+                        let name = "\(caller).\(index)"
+                        recorder.record(name)
+                        await recorder.flushAndWait()
+                        if !transport.sent(name) { unsent.append(name) }
+                    }
+                    return unsent
+                }
+            }
+            return await group.reduce(into: []) { $0 += $1 }
+        }
+
+        #expect(unsent == [])
+    }
+
     @Test("A record made before an awaited flush is on disk when the flush returns")
     func recordBeforeTheCallIsOnDiskAtReturn() async throws {
         let storage = GatedQueueStorage()
@@ -69,7 +100,7 @@ struct AwaitedFlushTests {
         let recorder = try makeRecorder(transport: transport, storage: GatedQueueStorage())
         recorder.updateConsent(.granted)
         recorder.record("a")
-        await recorder.drain()
+        await recorder.flushAndWait()
         try #require(recorder.secondsUntilRetry > 60)
 
         #expect(await flushReturns(recorder, within: 1))
@@ -228,4 +259,19 @@ struct AwaitedFlushTests {
             now: steppingClock(from: testDate(year: 2026, month: 3, day: 4))
         )
     }
+}
+
+/// Delivers everything, and answers whether a name was sent without walking
+/// what every call before it sent.
+private final class SentNamesTransport: SignalTransport {
+    func send(_ batch: SignalBatch) async -> TransportOutcome {
+        names.withLock { $0.formUnion(batch.signals.map(\.name)) }
+        return .delivered
+    }
+
+    func sent(_ name: String) -> Bool {
+        names.withLock { $0.contains(name) }
+    }
+
+    private let names = Mutex<Set<String>>([])
 }

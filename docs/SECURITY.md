@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Report it privately through GitHub's [private vulnerability
-reporting](https://github.com/seriouslysean/aethergram/security/advisories/new), which opens a
+reporting](https://github.com/splitleafhq/aethergram/security/advisories/new), which opens a
 draft advisory visible only to you and the maintainer. Do not describe it in a public issue.
 
 If that link does not open a draft advisory, open a public issue saying only that you need a

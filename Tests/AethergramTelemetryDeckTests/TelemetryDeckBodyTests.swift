@@ -95,19 +95,10 @@ struct TelemetryDeckBodyTests {
         }
     }
 
-    /// The vendor's own SDK stamps the session at enqueue, and the field is
-    /// read off the signal here for the same reason: the session a batch is
-    /// sent under is not the one its signals were recorded in.
-    @Test("sessionID is the session the signal was recorded in")
-    func sessionIDIsPerSignal() throws {
-        let element = try TelemetryDeckFixture.element(for: TelemetryDeckFixture.signal(sessionID: "session-7"))
-
-        #expect(try TelemetryDeckFixture.string(element["sessionID"], "sessionID") == "session-7")
-    }
-
-    /// One batch spans a session boundary whenever a restored queue drains
-    /// after the host opened a new session. A field read once per batch cannot
-    /// encode that: both elements would carry whichever session the send found.
+    /// The vendor's own SDK stamps the session at enqueue. One batch spans a
+    /// session boundary whenever a restored queue drains after the host opened
+    /// a new session, and a field read once per batch cannot encode that: both
+    /// elements would carry whichever session the send found.
     @Test("Two signals from different sessions keep their own identifiers in one batch")
     func sessionsInOneBatchAreNotCollapsedToOne() throws {
         let batch = TelemetryDeckFixture.batch(signals: [
@@ -125,16 +116,7 @@ struct TelemetryDeckBodyTests {
     /// rejects the fractional-seconds ISO8601 form a default `JSONEncoder`
     /// date strategy would not produce either. Both wrong answers land as a
     /// 4xx the adapter drops, so the exact string is the assertion.
-    @Test("receivedAt is the vendor's second-precision format")
-    func receivedAtFormat() throws {
-        let element = try TelemetryDeckFixture.element(for: TelemetryDeckFixture.signal())
-
-        #expect(try TelemetryDeckFixture.string(element["receivedAt"], "receivedAt")
-            == TelemetryDeckFixture.instantOnTheWire)
-        #expect(try TelemetryDeckFixture.string(element["receivedAt"], "receivedAt") == "2023-11-14T22:13:20+0000")
-    }
-
-    @Test("receivedAt is the recording instant, not the encoding instant")
+    @Test("receivedAt is the recording instant, in the vendor's second-precision format")
     func receivedAtIsPerSignal() throws {
         let earlier = TelemetryDeckFixture.signal(recordedAt: Date(timeIntervalSince1970: 1_000_000_000))
         let later = TelemetryDeckFixture.signal(name: "Example.Beta.sent")
@@ -225,19 +207,5 @@ struct TelemetryDeckBodyTests {
 
         let payload = try #require(element["payload"] as? [String: String])
         #expect(payload.isEmpty)
-    }
-
-    @Test("Payload values stay strings")
-    func payloadValuesStayStrings() throws {
-        let signal = TelemetryDeckFixture.signal(parameters: [
-            PayloadKey.retentionTotalSessionsCount: "12",
-            PayloadKey.runContextChannel: RunContextChannel.dev.rawValue
-        ])
-
-        let element = try TelemetryDeckFixture.element(for: signal)
-
-        let payload = try #require(element["payload"] as? [String: String])
-        #expect(payload["TelemetryDeck.Retention.totalSessionsCount"] == "12")
-        #expect(payload["TelemetryDeck.RunContext.channel"] == "dev")
     }
 }

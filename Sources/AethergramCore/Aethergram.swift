@@ -16,7 +16,7 @@ enum Aethergram {
     /// so it is set in the change that prepares a release. docs/STABILITY.md lists
     /// what the releases before 2.1.0 stamped, when this was a separate
     /// payload version.
-    static let version = "2.1.1"
+    static let version = "3.0.0"
 
     /// The pair as one grouping key, in the form the vendor's own SDK sent it.
     /// Derived rather than written a second time, so a version bump cannot

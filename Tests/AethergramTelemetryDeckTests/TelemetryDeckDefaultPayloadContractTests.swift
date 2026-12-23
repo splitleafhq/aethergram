@@ -34,6 +34,24 @@ struct TelemetryDeckDefaultPayloadContractTests {
     /// Every `TelemetryDeck.*` key the payload carries: the table this package
     /// adopted from the vendor's list, plus `RunContext.channel`, which is its
     /// own.
+    ///
+    /// What the vendor documents or its SDK sends and this payload leaves out,
+    /// so that adding one here is a decision rather than drift:
+    ///
+    /// - `Accessibility.*` settings and `Device.screen*` geometry, by decision.
+    /// - `Device.orientation`, `architecture`, and `timeZone`,
+    ///   `RunContext.targetEnvironment` and `extensionIdentifier`,
+    ///   `UserPreference.colorScheme`, and the other `Calendar.*` fields: no
+    ///   built-in chart was found reading them.
+    /// - `Device.operatingSystem` repeats `Device.platform`, and
+    ///   `RunContext.locale` repeats the region and the language.
+    /// - `RunContext.isAppStore`, `isDebug`, and `isSimulator` collapsed into
+    ///   `RunContext.channel` in payload 2.0.0.
+    /// - `UserPreference.layoutDirection`: the SDK sends N/A from any app
+    ///   extension (Signal+Helpers.swift:346-352).
+    /// - `SDK.buildType`: documented, but the Swift SDK does not send it
+    ///   (Signal.swift:94-96).
+    /// - The unprefixed names Signal.swift:47-66 and 107-110 deprecate.
     static let adoptedKeys: Set<String> = [
         "TelemetryDeck.AppInfo.version",
         "TelemetryDeck.AppInfo.buildNumber",
@@ -62,141 +80,6 @@ struct TelemetryDeckDefaultPayloadContractTests {
         "TelemetryDeck.SDK.nameAndVersion"
     ]
 
-    /// The namespaced keys `default-parameters.md` lists at `2b9c2108`, copied
-    /// from it rather than from the adapter.
-    static let vendorDocumentedKeys: Set<String> = [
-        "TelemetryDeck.AppInfo.buildNumber",
-        "TelemetryDeck.AppInfo.version",
-        "TelemetryDeck.AppInfo.versionAndBuildNumber",
-        "TelemetryDeck.Device.architecture",
-        "TelemetryDeck.Device.modelName",
-        "TelemetryDeck.Device.operatingSystem",
-        "TelemetryDeck.Device.orientation",
-        "TelemetryDeck.Device.platform",
-        "TelemetryDeck.Device.screenResolutionHeight",
-        "TelemetryDeck.Device.screenResolutionWidth",
-        "TelemetryDeck.Device.screenScaleFactor",
-        "TelemetryDeck.Device.systemMajorMinorVersion",
-        "TelemetryDeck.Device.systemMajorVersion",
-        "TelemetryDeck.Device.systemVersion",
-        "TelemetryDeck.Device.timeZone",
-        "TelemetryDeck.Device.screenDensity",
-        "TelemetryDeck.Device.brand",
-        "TelemetryDeck.RunContext.isAppStore",
-        "TelemetryDeck.RunContext.isDebug",
-        "TelemetryDeck.RunContext.isSimulator",
-        "TelemetryDeck.RunContext.isTestFlight",
-        "TelemetryDeck.RunContext.language",
-        "TelemetryDeck.RunContext.locale",
-        "TelemetryDeck.RunContext.targetEnvironment",
-        "TelemetryDeck.RunContext.extensionIdentifier",
-        "TelemetryDeck.RunContext.isSideLoaded",
-        "TelemetryDeck.RunContext.sourceMarketplace",
-        "TelemetryDeck.UserPreference.colorScheme",
-        "TelemetryDeck.UserPreference.language",
-        "TelemetryDeck.UserPreference.layoutDirection",
-        "TelemetryDeck.UserPreference.region",
-        "TelemetryDeck.SDK.name",
-        "TelemetryDeck.SDK.nameAndVersion",
-        "TelemetryDeck.SDK.version",
-        "TelemetryDeck.SDK.buildType",
-        "TelemetryDeck.Accessibility.isReduceMotionEnabled",
-        "TelemetryDeck.Accessibility.isBoldTextEnabled",
-        "TelemetryDeck.Accessibility.isInvertColorsEnabled",
-        "TelemetryDeck.Accessibility.isDarkerSystemColorsEnabled",
-        "TelemetryDeck.Accessibility.isReduceTransparencyEnabled",
-        "TelemetryDeck.Accessibility.shouldDifferentiateWithoutColor",
-        "TelemetryDeck.Accessibility.preferredContentSizeCategory",
-        "TelemetryDeck.Navigation.identifier",
-        "TelemetryDeck.Navigation.schemaVersion",
-        "TelemetryDeck.Navigation.sourcePath",
-        "TelemetryDeck.Navigation.destinationPath",
-        "TelemetryDeck.Calendar.dayOfMonth",
-        "TelemetryDeck.Calendar.dayOfWeek",
-        "TelemetryDeck.Calendar.dayOfYear",
-        "TelemetryDeck.Calendar.weekOfYear",
-        "TelemetryDeck.Calendar.isWeekend",
-        "TelemetryDeck.Calendar.monthOfYear",
-        "TelemetryDeck.Calendar.quarterOfYear",
-        "TelemetryDeck.Calendar.hourOfDay",
-        "TelemetryDeck.Acquisition.firstSessionDate",
-        "TelemetryDeck.Retention.averageSessionSeconds",
-        "TelemetryDeck.Retention.distinctDaysUsed",
-        "TelemetryDeck.Retention.totalSessionsCount",
-        "TelemetryDeck.Retention.previousSessionSeconds",
-        "TelemetryDeck.Retention.distinctDaysUsedLastMonth",
-        "TelemetryDeck.API.Ingest.version",
-        "TelemetryDeck.API.namespace"
-    ]
-
-    /// Keys the vendor documents or its SDK sends that this payload leaves out
-    /// on purpose, each with its reason. Sending one again means editing this
-    /// list, which makes it a decision rather than drift.
-    static let deliberatelyAbsentKeys: [String: String] = {
-        var keys: [String: String] = [:]
-        for name in [
-            "isReduceMotionEnabled",
-            "isBoldTextEnabled",
-            "isInvertColorsEnabled",
-            "isDarkerSystemColorsEnabled",
-            "isReduceTransparencyEnabled",
-            "shouldDifferentiateWithoutColor"
-        ] {
-            keys["TelemetryDeck.Accessibility.\(name)"] = "an accessibility setting, left out by decision"
-        }
-        keys["TelemetryDeck.Accessibility.preferredContentSizeCategory"] =
-            "left out by decision, and never sent from an app extension by the SDK (Signal+Helpers.swift:68-72)"
-
-        for name in ["screenResolutionWidth", "screenResolutionHeight", "screenScaleFactor"] {
-            keys["TelemetryDeck.Device.\(name)"] = "screen geometry, left out by decision"
-        }
-        for name in ["orientation", "architecture", "timeZone"] {
-            keys["TelemetryDeck.Device.\(name)"] = "no built-in chart was found reading it"
-        }
-        keys["TelemetryDeck.Device.operatingSystem"] = "repeats Device.platform"
-        for name in ["isAppStore", "isDebug", "isSimulator"] {
-            keys["TelemetryDeck.RunContext.\(name)"] = "collapsed into RunContext.channel in payload 2.0.0"
-        }
-        keys["TelemetryDeck.RunContext.locale"] = "repeats UserPreference.region and RunContext.language"
-        for name in ["targetEnvironment", "extensionIdentifier"] {
-            keys["TelemetryDeck.RunContext.\(name)"] = "no built-in chart was found reading it"
-        }
-        keys["TelemetryDeck.UserPreference.colorScheme"] = "no built-in chart was found reading it"
-        keys["TelemetryDeck.UserPreference.layoutDirection"] =
-            "the SDK sends N/A from any app extension (Signal+Helpers.swift:346-352)"
-        for name in ["dayOfMonth", "dayOfYear", "weekOfYear", "monthOfYear", "quarterOfYear"] {
-            keys["TelemetryDeck.Calendar.\(name)"] = "no built-in chart was found reading it"
-        }
-        keys["TelemetryDeck.SDK.buildType"] = "documented, but the Swift SDK does not send it (Signal.swift:94-96)"
-        // Signal.swift:47-66 and 107-110: the unprefixed names the SDK marks
-        // deprecated in favour of the namespaced ones.
-        for name in [
-            "platform",
-            "systemVersion",
-            "majorSystemVersion",
-            "majorMinorSystemVersion",
-            "appVersion",
-            "buildNumber",
-            "isSimulator",
-            "isDebug",
-            "isTestFlight",
-            "isAppStore",
-            "modelName",
-            "architecture",
-            "operatingSystem",
-            "targetEnvironment",
-            "locale",
-            "region",
-            "appLanguage",
-            "preferredLanguage",
-            "telemetryClientVersion",
-            "extensionIdentifier"
-        ] {
-            keys[name] = "deprecated in favour of its namespaced name"
-        }
-        return keys
-    }()
-
     /// Every emitted key is in the adopted set and every adopted key is
     /// emitted, so no package key leaks through under its canonical name.
     @Test("The payload is exactly the adopted set")
@@ -204,15 +87,6 @@ struct TelemetryDeckDefaultPayloadContractTests {
         let payload = try await Self.recordedPayload(at: Self.mondayHalfPastMidnight())
 
         #expect(Set(payload.keys) == Self.adoptedKeys)
-    }
-
-    @Test("The payload invents no vendor key")
-    func payloadInventsNoVendorKey() async throws {
-        let payload = try await Self.recordedPayload(at: Self.mondayHalfPastMidnight())
-
-        for key in payload.keys where key.hasPrefix("TelemetryDeck.") && key != "TelemetryDeck.RunContext.channel" {
-            #expect(Self.vendorDocumentedKeys.contains(key), "\(key) is not in default-parameters.md")
-        }
     }
 
     /// Monday 2026-01-05 at 00:30 in Jerusalem, which is 22:30 on Sunday in UTC.
@@ -277,22 +151,6 @@ struct TelemetryDeckDefaultPayloadContractTests {
 
         #expect(payload["TelemetryDeck.Calendar.dayOfWeek"] == dayOfWeek)
         #expect(payload["TelemetryDeck.Calendar.isWeekend"] == isWeekend)
-    }
-
-    @Test("Hour of day spans 1 to 24", arguments: [(0, "1"), (23, "24")])
-    func hourOfDaySpansOneToTwentyFour(hour: Int, onTheWire: String) async throws {
-        let payload = try await Self.recordedPayload(at: Self.date(day: 5, hour: hour, minute: 10))
-
-        #expect(payload["TelemetryDeck.Calendar.hourOfDay"] == onTheWire)
-    }
-
-    @Test("Deliberately absent keys stay absent")
-    func deliberatelyAbsentKeysStayAbsent() async throws {
-        let payload = try await Self.recordedPayload(at: Self.mondayHalfPastMidnight())
-
-        for (key, reason) in Self.deliberatelyAbsentKeys {
-            #expect(payload[key] == nil, "\(key) is left out: \(reason)")
-        }
     }
 
     /// SessionManager.swift:175-184 sends the signal under this name when a

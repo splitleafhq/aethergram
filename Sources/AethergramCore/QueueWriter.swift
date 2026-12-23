@@ -32,25 +32,16 @@ import Synchronization
 /// erased, and it stays pending under any snapshot submitted after it, because
 /// a snapshot describes only what the recorder holds: a store can hold more
 /// than that — a file it could not read, one it could not reach — and only
-/// the erase says to drop it. The drain runs the purge, then the snapshot.
+/// the erase says to drop it.
 ///
-/// **The barrier.** Every submit takes a ticket, in submit order, and a wait
-/// takes the newest at its call. A waiter returns once a write has landed
-/// that covers every submission up to its ticket: the first drain step to
-/// start after that submission has ended. Nothing submitted after the call
-/// is promised by the return, even when it happens to be on the store by
-/// then.
-///
-/// A later submission can still lengthen the wait, within that one step and
-/// never by another. A step takes everything pending when it starts,
-/// submissions made after the waiter included, and makes at most two store
-/// calls: the purge, then the newest snapshot. A later snapshot that
-/// supersedes a pending one, or a later purge that drops it, replaces that
-/// call. The step makes one more call than the waiter's own submissions
-/// needed only when it ends up holding a purge and a snapshot where those
-/// held one of the two — a snapshot coalesced behind a pending purge is the
-/// case the recorder meets. A submission made once the step has started
-/// goes to the next step, which the waiter does not wait for.
+/// **The barrier.** Each block on the queue is one step: it takes everything
+/// pending and makes at most two store calls, the purge, then the newest
+/// snapshot. An intent that finds nothing pending queues the step that will
+/// write it, and one that finds something pending rides the step already
+/// queued. So everything submitted before a call has its step on the queue
+/// when the call is made, and a wait is one more block behind it. A submission
+/// made after the call can join that step, but never puts another in front of
+/// the wait.
 ///
 /// **What this costs.** The write no longer completes before `record` returns,
 /// so a kill in the microseconds between them loses that signal where the
@@ -85,17 +76,18 @@ final class QueueWriter: Sendable {
 
     /// Blocks until every write submitted before the call has reached the
     /// store. A write submitted after it, from any thread, is not promised by
-    /// it, and lengthens it by at most one store call, as the type's barrier
-    /// describes. Two callers need it: the consumer's deactivation path,
-    /// where the process is about to stop being allowed to run, and an erase,
-    /// which promises the file is gone rather than that a delete was asked
-    /// for.
+    /// it. Two callers need it: the consumer's deactivation path, where the
+    /// process is about to stop being allowed to run, and an erase, which
+    /// promises the file is gone rather than that a delete was asked for.
     ///
-    /// Called from the writer's own queue, it waits on itself.
+    /// `sync` rather than a semaphore because the caller is often the main
+    /// thread: Dispatch raises the queue to the waiting thread's priority,
+    /// and a semaphore has no owner to raise, which leaves the main thread
+    /// waiting on `.utility` work whenever the device is busy.
+    ///
+    /// Called from the writer's own queue, it traps.
     func waitForPendingWrites() {
-        let released = DispatchSemaphore(value: 0)
-        guard enqueueWaiter({ released.signal() }) else { return }
-        released.wait()
+        queue.sync {}
     }
 
     /// `waitForPendingWrites()` for an async caller: the same barrier, reached
@@ -110,10 +102,8 @@ final class QueueWriter: Sendable {
     /// name wins in every async context, which would turn each existing
     /// unawaited call there into a compile error.
     func awaitPendingWrites() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            if !enqueueWaiter({ continuation.resume() }) {
-                continuation.resume()
-            }
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume() }
         }
     }
 
@@ -131,89 +121,36 @@ final class QueueWriter: Sendable {
         }
     }
 
-    /// A caller of the barrier, released once the store has every intent up
-    /// to `ticket`.
-    private struct Waiter {
-        let ticket: UInt64
-        let release: @Sendable () -> Void
-    }
-
-    /// Everything the lock guards, read and written only inside `withLock`.
-    ///
-    /// Tickets are what make the barrier exact. Each submit takes the next
-    /// one, and a drain that takes `pending` takes the newest ticket with it,
-    /// because what it takes is the merge of every intent up to that one. A
-    /// wait for "nothing pending" instead lasts as long as anyone keeps
-    /// submitting, and a wait for "the queue has run what it holds" can run
-    /// ahead of a submit that has not reached the queue yet.
-    private struct State {
-        var pending = Pending()
-        var scheduled = false
-        var submitted: UInt64 = 0
-        var completed: UInt64 = 0
-        /// In ticket order, because tickets are taken in submit order.
-        var waiters: [Waiter] = []
-    }
-
     private let storage: any SignalQueueStorage
     private let queue: DispatchQueue
-    private let state = Mutex(State())
+    private let pending = Mutex(Pending())
 
     private func submit(_ update: (inout Pending) -> Void) {
-        state.withLock { state in
-            update(&state.pending)
-            state.submitted += 1
-            guard !state.scheduled else { return }
-            state.scheduled = true
-            // `self` is captured strongly because a snapshot has
-            // to outlive the recorder that submitted it: `record` does not wait,
-            // so a recorder released before the queue runs would take the writer,
+        pending.withLock { pending in
+            let needsStep = pending.isEmpty
+            update(&pending)
+            guard needsStep else { return }
+            // Queued inside the lock: unlocking first would let a wait called
+            // after a second submission get ahead of the step that writes it.
+            // `self` is captured strongly because a snapshot has to outlive
+            // the recorder that submitted it: `record` does not wait, so a
+            // recorder released before the queue runs would take the writer,
             // and the unwritten signal, down with it.
-            queue.async { self.drain() }
+            queue.async { self.writePending() }
         }
     }
 
-    /// Whether the caller has something to wait for. Asked and registered in
-    /// one critical section, so a drain cannot complete the ticket between
-    /// the question and the registration and leave the waiter unreleased.
-    private func enqueueWaiter(_ release: @escaping @Sendable () -> Void) -> Bool {
-        state.withLock { state in
-            guard state.completed < state.submitted else { return false }
-            state.waiters.append(Waiter(ticket: state.submitted, release: release))
-            return true
+    /// One step, run on `queue`.
+    private func writePending() {
+        let next = pending.withLock { pending in
+            defer { pending = Pending() }
+            return pending
         }
-    }
-
-    /// Runs on `queue`. Keeps writing what is pending until nothing is left,
-    /// so a burst submitted while a write is in flight still coalesces into
-    /// one dispatch rather than queuing one closure per submit. Releases each
-    /// waiter as the write covering its ticket lands, not when the drain
-    /// goes idle.
-    private func drain() {
-        while true {
-            let taken: (next: Pending, ticket: UInt64)? = state.withLock { state in
-                guard !state.pending.isEmpty else {
-                    state.scheduled = false
-                    return nil
-                }
-                defer { state.pending = Pending() }
-                return (state.pending, state.submitted)
-            }
-            guard let taken else { return }
-            if taken.next.purge {
-                storage.purge()
-            }
-            if let signals = taken.next.contents {
-                storage.persist(signals)
-            }
-            let released = state.withLock { state in
-                state.completed = taken.ticket
-                let covered = state.waiters.prefix { $0.ticket <= taken.ticket }
-                state.waiters.removeFirst(covered.count)
-                return covered
-            }
-            // Outside the lock: a released caller may submit straight away.
-            released.forEach { $0.release() }
+        if next.purge {
+            storage.purge()
+        }
+        if let signals = next.contents {
+            storage.persist(signals)
         }
     }
 }
