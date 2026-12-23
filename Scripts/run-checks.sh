@@ -49,6 +49,7 @@ trap 'rm -rf "$TMP"' EXIT
 # moves that floor fails here.
 FOREIGN=200
 OWN=199
+NEAR=7
 
 it "a leak staged then reverted in the working tree is still refused"
 CLONE="$TMP/clone"
@@ -148,6 +149,7 @@ done 3<<EOF
 a Linux home path|absolute home path|see /home/$WHO/notes
 an email address|email address|write to someone${AT}example.com
 a cross-repo issue reference|cross-repo issue reference|see foo/bar#$FOREIGN
+a cross-repo reference to a dotted name|cross-repo issue reference|see foo/.bar.baz#$NEAR
 a foreign issue number|foreign issue number|see #$FOREIGN
 a private record reference|private record reference|see DR-$FOREIGN
 a private ruling reference|private record reference|see RL-$FOREIGN
@@ -183,7 +185,6 @@ fi
 # rather than read as a person. A `#` line is still scanned,
 # since whether git strips it depends on how the commit was made. GitHub's merge subject is refused
 # here although history forgives it, because no hook ever sees one GitHub wrote.
-NEAR=7
 _n=0
 while IFS='|' read -r name where line <&3; do
     _n=$((_n + 1))
@@ -203,6 +204,7 @@ a macOS home path|body|See /Users/$WHO/notes.
 a Linux home path|body|See /home/$WHO/notes.
 an email address|body|Reported by someone${AT}example.com.
 a cross-repo issue reference|body|See foo/bar#$NEAR.
+a cross-repo reference to a dotted name|body|See foo/.bar.baz#$NEAR.
 an issue number|body|See #$FOREIGN for why.
 a pull request number ending the subject|subject|fix: crash when the widget reloads (#$FOREIGN)
 GitHub's merge subject|subject|Merge pull request #$FOREIGN from seriouslysean/x
