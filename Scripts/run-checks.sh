@@ -282,127 +282,63 @@ fixture_git() {
         -c core.hooksPath=/dev/null "$@"
 }
 
+# A repository named $1 with the scanner in it and one commit, whose message is the arguments after.
+history_repo() {
+    HIST="$TMP/history-$1"; shift
+    mkdir -p "$HIST/Scripts" && cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/" \
+        && fixture_git -C "$HIST" init -q && fixture_git -C "$HIST" commit -q --allow-empty "$@"
+}
+# The same with a side branch merged into it under the subject $2.
+history_merge() {
+    history_repo "$1" -m 'fix: a thing' \
+        && fixture_git -C "$HIST" checkout -q -b side \
+        && fixture_git -C "$HIST" commit -q --allow-empty -m 'fix: another thing' \
+        && fixture_git -C "$HIST" checkout -q - \
+        && fixture_git -C "$HIST" merge -q --no-ff -m "$2" side
+}
+history_scan() { OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; }
+accepted_in_history() {
+    if history_scan; then pass; else printf '%s\n' "$OUT"; fail "$1 was refused in history"; fi
+}
+# The number is what each refused message carries, so a refusal that does not name it is for another
+# reason.
+refused_in_history() {
+    if history_scan; then
+        fail "$1 was accepted in history"
+    elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
+        printf '%s\n' "$OUT"
+        fail "the scanner refused for a reason other than $1"
+    else
+        pass
+    fi
+}
+MERGE_SUBJECT="Merge pull request #$FOREIGN from seriouslysean/$FOREIGN-a-branch"
+
 it "a merge commit carrying GitHub's merge subject is accepted in history"
-HIST="$TMP/history-ok"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'fix: a thing' \
-    && fixture_git checkout -q -b side \
-    && fixture_git commit -q --allow-empty -m 'fix: another thing' \
-    && fixture_git checkout -q - \
-    && fixture_git merge -q --no-ff -m "Merge pull request #$FOREIGN from seriouslysean/$FOREIGN-a-branch" side
-) || fail "the fixture history could not be built"
-if OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the subject GitHub writes on a merge commit was refused in history"
-fi
+history_merge ok "$MERGE_SUBJECT" || fail "the fixture history could not be built"
+accepted_in_history "the subject GitHub writes on a merge commit"
 
 it "a pull request number ending a subject is refused in history"
-HIST="$TMP/history-squash"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m "fix: crash when the widget reloads (#$FOREIGN)"
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a subject ending in a pull request number was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the subject"
-else
-    pass
-fi
+history_repo squash -m "fix: crash when the widget reloads (#$FOREIGN)" || fail "the fixture history could not be built"
+refused_in_history "a subject ending in a pull request number"
 
 it "a merge subject on a commit that is not a merge is refused in history"
-HIST="$TMP/history-typed-merge"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m "Merge pull request #$FOREIGN from seriouslysean/x"
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a merge subject typed onto a single-parent commit was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the subject"
-else
-    pass
-fi
+history_repo typed-merge -m "$MERGE_SUBJECT" || fail "the fixture history could not be built"
+refused_in_history "a merge subject typed onto a single-parent commit"
 
 it "a merge subject naming another owner is refused in history"
-HIST="$TMP/history-other-owner"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'fix: a thing' \
-    && fixture_git checkout -q -b side \
-    && fixture_git commit -q --allow-empty -m 'fix: another thing' \
-    && fixture_git checkout -q - \
-    && fixture_git merge -q --no-ff -m "Merge pull request #$FOREIGN from another-owner/$FOREIGN-a-branch" side
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a merge subject naming another owner was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the subject"
-else
-    pass
-fi
+history_merge other-owner "Merge pull request #$FOREIGN from another-owner/$FOREIGN-a-branch" \
+    || fail "the fixture history could not be built"
+refused_in_history "a merge subject naming another owner"
 
 it "a merge subject's shape in a body is still refused in history"
-HIST="$TMP/history-body"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'fix: a thing' -m "Merge pull request #$FOREIGN from seriouslysean/$FOREIGN-a-branch"
-) || fail "the fixture history could not be built"
-OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; SCAN_RC=$?
-if [ "$SCAN_RC" -eq 0 ]; then
-    fail "a merge subject's shape in a body was accepted in history"
-elif ! printf '%s\n' "$OUT" | grep -q "#$FOREIGN"; then
-    printf '%s\n' "$OUT"
-    fail "the scanner refused for a reason other than the body line"
-else
-    pass
-fi
+history_repo body -m 'fix: a thing' -m "$MERGE_SUBJECT" || fail "the fixture history could not be built"
+refused_in_history "a merge subject's shape in a body"
 
 it "a person's co-author trailer on a squash merge is accepted in history"
-HIST="$TMP/history-person"
-mkdir -p "$HIST/Scripts"
-cp "$ROOT/Scripts/scan-for-leaks.sh" "$HIST/Scripts/scan-for-leaks.sh"
-chmod +x "$HIST/Scripts/scan-for-leaks.sh"
-(
-    cd "$HIST" \
-    && fixture_git init -q \
-    && fixture_git commit -q --allow-empty -m 'chore: a thing (#7)' -m "Co-authored-by: Drizzt Do'Urden <drizzt${AT}example.org>"
-) || fail "the fixture history could not be built"
-if OUT="$(cd "$HIST" && ./Scripts/scan-for-leaks.sh --all 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "a person's co-author trailer was refused in history"
-fi
+history_repo person -m 'chore: a thing (#7)' -m "Co-authored-by: Drizzt Do'Urden <drizzt${AT}example.org>" \
+    || fail "the fixture history could not be built"
+accepted_in_history "a person's co-author trailer"
 
 it "what a verbose commit appends below the scissors line is not scanned"
 printf 'fix: a thing\n\n# ------------------------ >8 ------------------------\ndiff --git a/x b/x\n+see #%s\n' "$FOREIGN" > "$TMP/verbose"
