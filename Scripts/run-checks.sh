@@ -381,10 +381,7 @@ api_checks() {
     fi
 
     it "a commit tagged for its release is compared with the release before it"
-    TAGGED="$TMP/tagged"
-    git clone -q --no-checkout "$ROOT" "$TAGGED" && git -C "$TAGGED" checkout -q v0.3.0 \
-        && cp "$ROOT/Scripts/check-api-breaks.sh" "$TAGGED/Scripts/"
-    OUT="$("$TAGGED/Scripts/check-api-breaks.sh" --scratch "$API" --head HEAD --release 0.3.0 2>&1)"; GATE_RC=$?
+    OUT="$(api_gate --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
     if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
         printf '%s\n' "$OUT"
         fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
@@ -594,6 +591,29 @@ elif ! printf '%s\n' "$OUT" | grep -q 'AethergramTelemetryDeck'; then
     fail "the core build failed for a reason other than the import"
 else
     pass
+fi
+
+# No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
+# build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
+# "could not search", which must not pass.
+disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(to' "$1"; [ $? -eq 1 ]; }
+
+it "an adapter that writes to disk is refused"
+printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
+if disk_gate "$TMP/AdapterWrites.swift" > /dev/null; then
+    fail "an adapter writing its request body to a file passed"
+elif disk_gate "$TMP/no-such-adapter" > /dev/null 2>&1; then
+    fail "a search that read nothing passed"
+else
+    pass
+fi
+
+it "the adapter writes nothing to disk"
+if OUT="$(disk_gate "$ROOT/Sources/AethergramTelemetryDeck")"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the adapter names a file or defaults API"
 fi
 
 it "the iOS arm, the release arm, and extension-unsafe API are each compiled"
@@ -841,7 +861,7 @@ tests_run() { printf '%s\n' "$1" | sed -n 's/.*Test run with \([0-9][0-9]*\) tes
 
 # A floor rather than an exact count: suites grow in parallel lanes, and a floor only fails when
 # tests go missing. Raise it when the suite grows; lower it only with the tests it lost named.
-ROOT_TESTS_FLOOR=194
+ROOT_TESTS_FLOOR=200
 root_ran_enough() { [ "$1" -eq 0 ] && [ "$(tests_run "$2")" -ge "$ROOT_TESTS_FLOOR" ] 2>/dev/null; }
 
 summary() { printf 'Test run with %s in 7 suites passed after 0.160 seconds.' "$1"; }
