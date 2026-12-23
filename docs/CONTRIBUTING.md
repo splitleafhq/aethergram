@@ -57,7 +57,7 @@ Deepen a shallow clone with `git fetch --unshallow --tags` first. The gates, in 
 | Leak scan | No tracked file's name or staged content identifies a consumer, a person, or a machine. File contents in earlier commits are not scanned |
 | iOS builds | The package for iOS in release as extension-safe (`-application-extension`), and the core alone with no adapter in reach |
 | Privacy manifest | `PrivacyInfo.xcprivacy` declares Product Interaction and Device ID, neither linked nor used for tracking, for analytics alone, and no tracking, tracking domain, or required-reason API. The iOS build ships it unchanged in the adapter's bundle, and no other bundle carries one |
-| Adapter storage | The adapter names no file or defaults API, because no erase reaches what it would write |
+| Adapter storage | The adapter's source names none of the common file and defaults APIs, because no erase reaches what it would write. It is a search for the names, so review still has to catch another way |
 | watchOS build | The package builds for watchOS in release at its declared floor, watchOS 11 |
 | Consumer fixture | `Tests/Fixtures/ConsumerHost`, a package that imports the umbrella alone with no upcoming-feature flag, builds for iOS as extension-safe, and the root package takes nothing from it |
 | Release heading | `Scripts/check-release-heading.sh` refuses a heading that names another release, has no date, or uses a hyphen for the dash |

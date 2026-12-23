@@ -20,7 +20,7 @@ Two changes to the API list. The payload keeps its keys and their forms.
   conformance the recorder is given. The recorder used to hand its limit to a
   `FileSignalQueueStorage` alone, and one behind another conformance kept 1,000.
 - The hour, weekday, and day counts follow the device when its time zone or calendar changes. A
-  recorder given no `calendar:` kept the one the process started with, so a process that outlived a
+  recorder given no `calendar:` kept the one it was created under, so a process that outlived a
   flight reported the old hour, and could count the wrong day. A calendar passed in stays as given.
 - `flush()`, `reset()`, `resetClosingCollection(during:)`, and a decline no longer wait at the
   priority of the queue writer. They waited on a semaphore, which cannot raise the thread it waits
@@ -37,8 +37,8 @@ Two changes to the API list. The payload keeps its keys and their forms.
 
 - `Scripts/check-api-breaks.sh` compares a commit already tagged for its release with the release
   before it. It compared the release with itself, so a break in one passed.
-- `Scripts/run-checks.sh` refuses an adapter that names a file or defaults API. Nothing an adapter
-  wrote to disk would be reached by an erase.
+- `Scripts/run-checks.sh` refuses an adapter whose source names a common file or defaults API, because
+  no erase would reach what it wrote.
 - The version gates refuse a leading zero, and read a heading with a tab after the hashes as the top
   one instead of skipping it.
 

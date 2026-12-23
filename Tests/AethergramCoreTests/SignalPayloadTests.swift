@@ -484,12 +484,9 @@ struct SignalPayloadTests {
     @Test("A recorder given no calendar follows a change of time zone")
     func defaultCalendarFollowsTheTimeZone() async throws {
         let directory = try #require(TestTempDirectory.url)
-        let original = NSTimeZone.default
-        defer { NSTimeZone.default = original }
         let transport = SpyTransport()
         let retention = SpyRetentionStore()
         let instant = try testDate(year: 2026, month: 12, day: 21, hour: 5)
-        NSTimeZone.default = try #require(TimeZone(identifier: "America/New_York"))
         let recorder = SignalRecorder(
             configuration: testConfiguration(transmitInterval: 3600),
             transport: transport,
@@ -501,11 +498,16 @@ struct SignalPayloadTests {
         )
         recorder.updateConsent(.granted)
 
-        for zone in ["America/New_York", "America/Los_Angeles", "America/New_York"] {
-            NSTimeZone.default = try #require(TimeZone(identifier: zone))
-            recorder.beginSession()
-            recorder.record("alpha")
-            recorder.endSession()
+        do {
+            // Put back before the wait, so the change lasts for one synchronous stretch.
+            let original = NSTimeZone.default
+            defer { NSTimeZone.default = original }
+            for zone in ["America/New_York", "America/Los_Angeles", "America/New_York"] {
+                NSTimeZone.default = try #require(TimeZone(identifier: zone))
+                recorder.beginSession()
+                recorder.record("alpha")
+                recorder.endSession()
+            }
         }
         await recorder.flushAndWait()
 

@@ -108,9 +108,9 @@ retrying against an endpoint that will keep refusing. Past `queueLimit` the olde
 dropped, because the recent ones describe the version someone is actually running.
 
 Delivery is best effort and can repeat. A process killed after the server took a batch, and before
-the batch's removal reached disk, leaves it queued, and the next process sends it again. A signal is
-never delivered when the server permanently rejects it, when it is the oldest past `queueLimit`, or
-when the process is killed before the signal reaches disk or the server.
+the batch's removal reached disk, leaves it queued, and the next process sends it again. A signal can
+also never arrive: the server can reject it for good, it can be the oldest past `queueLimit`, and the
+process can be killed before the signal reaches disk or the server.
 
 Recording is synchronous and never throws. Queue persistence and transmission are deferred off the
 caller.

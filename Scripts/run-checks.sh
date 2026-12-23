@@ -596,7 +596,7 @@ fi
 # No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
 # build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
 # "could not search", which must not pass.
-disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(to' "$1"; [ $? -eq 1 ]; }
+disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(' "$1"; [ $? -eq 1 ]; }
 
 it "an adapter that writes to disk is refused"
 printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
