@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           # This repository's own branches and tags, from the last week. Six attempts at most, and
           # two hours of rest after the last one. The ref is encoded for the URL it goes into.
-          runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?status=failure&per_page=100" --jq '
+          runs=$(gh api --paginate "repos/$REPO/actions/workflows/ci.yml/runs?status=failure&per_page=100" --jq '
             .workflow_runs[]
             | select(.head_repository.full_name == env.REPO)
             | select((now - (.created_at | fromdate)) < 604800)
@@ -37,10 +37,10 @@ jobs:
             | [.id, .head_sha, (.head_branch | @uri)] | @tsv')
           while IFS=$'\t' read -r id sha ref; do
             [ -n "$id" ] || continue
-            # A newer commit or a deleted branch: nothing waits on this run. GitHub answers 422 for
-            # a ref that is gone; any other error stops the job.
+            # A newer commit or a deleted branch: nothing waits on this run. Any error
+            # but GitHub's answer for a ref that is gone stops the job.
             if ! head=$(gh api "repos/$REPO/commits/$ref" --jq .sha 2>&1); then
-              case "$head" in *"HTTP 422"* | *"HTTP 404"*) continue ;; esac
+              case "$head" in *"No commit found for SHA"*) continue ;; esac
               echo "$head"
               exit 1
             fi

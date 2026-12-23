@@ -22,7 +22,7 @@ It takes a few minutes.
 
 CI needs a Mac from GitHub, which sometimes has none and fails the run with "The job was not acquired by
 Runner". No test ran, so there is nothing to fix: `.github/workflows/retry-mac.yml` tries again every few
-hours, up to six attempts, while the commit is still the head of its branch or tag.
+hours, up to six attempts, for a week, while the commit is still the head of its branch or tag.
 
 ## The rule that matters
 
