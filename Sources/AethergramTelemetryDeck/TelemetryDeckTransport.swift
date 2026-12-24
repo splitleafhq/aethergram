@@ -1,8 +1,17 @@
 import AethergramCore
 import Foundation
-import os
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+#if canImport(os)
+    import os
+#endif
 
-internal import CryptoKit
+#if canImport(CryptoKit)
+    internal import CryptoKit
+#else
+    internal import Crypto
+#endif
 
 /// `SignalTransport` over TelemetryDeck's documented v2 ingest API.
 ///

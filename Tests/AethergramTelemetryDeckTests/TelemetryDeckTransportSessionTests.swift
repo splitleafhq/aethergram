@@ -1,6 +1,9 @@
 import AethergramCore
 @testable import AethergramTelemetryDeck
 import Foundation
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
 import AethergramTestSupport
 import Testing
 
@@ -60,23 +63,26 @@ struct TelemetryDeckTransportSessionTests {
         #expect(configuration.baseURL.absoluteString == base)
     }
 
-    @Test("A host that builds a transport over a background session and never sends keeps running")
-    func backgroundSessionConstructsWithoutTrapping() async {
-        await #expect(processExitsWith: .success) {
-            let configuration = URLSessionConfiguration.background(withIdentifier: "aethergram.tests.\(UUID())")
-            _ = TelemetryDeckFixture.transport(session: URLSession(configuration: configuration))
+    // Linux's Foundation has no background session to build.
+    #if !os(Linux)
+        @Test("A host that builds a transport over a background session and never sends keeps running")
+        func backgroundSessionConstructsWithoutTrapping() async {
+            await #expect(processExitsWith: .success) {
+                let configuration = URLSessionConfiguration.background(withIdentifier: "aethergram.tests.\(UUID())")
+                _ = TelemetryDeckFixture.transport(session: URLSession(configuration: configuration))
+            }
         }
-    }
 
-    @Test("A send over a background session traps with a message that names the session")
-    func backgroundSessionTrapsAtTheFirstSend() async throws {
-        let result = await #expect(processExitsWith: .failure, observing: [\.standardErrorContent]) {
-            let configuration = URLSessionConfiguration.background(withIdentifier: "aethergram.tests.\(UUID())")
-            let transport = TelemetryDeckFixture.transport(session: URLSession(configuration: configuration))
-            _ = await transport.send(TelemetryDeckFixture.batch())
+        @Test("A send over a background session traps with a message that names the session")
+        func backgroundSessionTrapsAtTheFirstSend() async throws {
+            let result = await #expect(processExitsWith: .failure, observing: [\.standardErrorContent]) {
+                let configuration = URLSessionConfiguration.background(withIdentifier: "aethergram.tests.\(UUID())")
+                let transport = TelemetryDeckFixture.transport(session: URLSession(configuration: configuration))
+                _ = await transport.send(TelemetryDeckFixture.batch())
+            }
+            let standardError = try #require(result).standardErrorContent
+            #expect(String(decoding: standardError, as: UTF8.self)
+                .contains("TelemetryDeckTransport cannot send over a background URLSession"))
         }
-        let standardError = try #require(result).standardErrorContent
-        #expect(String(decoding: standardError, as: UTF8.self)
-            .contains("TelemetryDeckTransport cannot send over a background URLSession"))
-    }
+    #endif
 }

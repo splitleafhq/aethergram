@@ -13,3 +13,8 @@ Tests/Fixtures/ConsumerHost/Package.resolved
 
 # Agent worktrees
 .claude/worktrees/
+
+# A library commits no Package.resolved. The checks on Linux write one.
+/Package.resolved
+
+.claude/worktrees/

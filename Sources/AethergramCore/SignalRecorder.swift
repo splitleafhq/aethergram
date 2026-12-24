@@ -1,5 +1,7 @@
 import Foundation
-import os
+#if canImport(os)
+    import os
+#endif
 
 /// The package's one entry point: consent gate, durable queue, batching,
 /// backoff, and the retention counters, over a transport it knows nothing

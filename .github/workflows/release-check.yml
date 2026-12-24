@@ -1,0 +1,57 @@
+name: Release check
+
+# Every check, the ones that need Xcode included, on the tagged commit and GitHub's Mac. GitHub fails
+# the job when it finds no Mac within about 15 minutes. Nothing waits for it by itself: rerun it by
+# hand before publishing the release (docs/CONTRIBUTING.md, Releasing).
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test-macos:
+    # Pinned, not `macos-latest`: the label moves to a new image on GitHub's schedule, and a
+    # toolchain change arriving that way is a red build nobody asked for.
+    runs-on: macos-26
+    # The api-break gate builds every release tag it compares and the working tree on top of the
+    # iOS, watchOS, and test builds, so the cap leaves room for all of them cold on three cores.
+    timeout-minutes: 30
+    env:
+      # Pinned rather than whatever `xcode-select` points at, for the same reason. Swift tools 6.3
+      # is the manifest's floor, so the Xcode that provides it is part of what CI proves.
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      # Full history: the api-break gate builds the release tags it compares, and several gates
+      # are proved on files as those releases had them. A shallow (depth-1) checkout holds neither.
+      # A tag can be moved to other code after review; a commit SHA cannot.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A pin that silently falls back to the image default is a pin that proves nothing, so fail
+      # here and print what the image actually has rather than compiling against a surprise.
+      - name: verify the toolchain
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "pinned Xcode not on this image; available:"
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          version=$(swift --version 2>&1)
+          echo "$version"
+          # A floor and a ceiling on purpose: 6.3 is the manifest's minimum, and a new major
+          # arriving through a changed image should be a deliberate bump, not a silent one.
+          grep -qE 'Swift version 6\.([3-9]|[1-9][0-9])' <<<"$version" || {
+            echo "the pinned Xcode does not provide Swift 6.3 or newer"
+            exit 1
+          }
+
+      - name: release heading
+        run: Scripts/check-release-heading.sh "$GITHUB_REF_NAME"
+
+      - name: suite
+        run: Scripts/run-checks.sh

@@ -1,17 +1,28 @@
 #!/bin/sh
-# Aethergram repo checks. The gates run in the order a failure is cheapest to read.
+# Aethergram repo checks.
 #
-#   Scripts/run-checks.sh    offline, no network; needs the release tags, so not a shallow clone
+#   Scripts/run-checks.sh               every gate; needs Xcode
+#   Scripts/run-checks.sh --portable    the gates that need no Apple tool, which is what CI runs on Linux
+#
+# Both need the release tags, so not a shallow clone. Neither needs the network, except that Linux
+# fetches swift-crypto.
 #
 # The leak scan runs first because it is milliseconds and its failure is about what is committed
 # rather than what the code does. The commit-message gate is proved next on known-bad input, since
-# a gate that never fires looks exactly like one that passes. The build gates compile what the suite
-# cannot reach, the consumer fixture compiles what a host writes, the api-break gate holds
-# the public API to what the release being prepared may change, the release heading gate is proved
+# a gate that never fires looks exactly like one that passes. The release heading gate is proved
 # on the refusals a tag push would make, the version stamp gate holds the version a signal carries
-# to that heading, and `swift test` is the correctness gate.
+# to that heading, and `swift test` is the correctness gate. Then the gates only a Mac can run: the
+# build gates compile what the suite cannot reach, the consumer fixture compiles what a host writes,
+# and the api-break gate holds the public API to what the release being prepared may change.
 
 set -u
+
+PORTABLE=""
+case "${1:-}" in
+    "") ;;
+    --portable) PORTABLE=1 ;;
+    *) printf 'usage: run-checks.sh [--portable]\n' >&2; exit 2 ;;
+esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -19,11 +30,17 @@ PASS=0
 FAIL=0
 CURRENT=""
 
-it() { CURRENT="$1"; }
+it() { CURRENT="$1"; STARTED="$(date +%s)"; }
+took() { echo "$(($(date +%s) - STARTED)) s"; }
 # Count first, print second. A printf that fails to write -- a full disk, a closed pipe -- must
 # still leave FAIL nonzero, or a real failure becomes exit 0 on the run a release gates on.
-pass() { PASS=$((PASS + 1)); printf '  ok    %s\n' "$CURRENT"; }
-fail() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n         %s\n' "$CURRENT" "$1"; }
+pass() { PASS=$((PASS + 1)); printf '  ok    %s (%s)\n' "$CURRENT" "$(took)"; }
+fail() { FAIL=$((FAIL + 1)); printf '  FAIL  %s (%s)\n         %s\n' "$CURRENT" "$(took)" "$1"; }
+finish() {
+    printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+    [ "$FAIL" -eq 0 ]
+    exit
+}
 
 printf '\nleak scan\n'
 
@@ -364,9 +381,270 @@ else
     fail "the diff a verbose commit appends was scanned"
 fi
 
+printf '\nrelease heading gate\n'
+
+# CI runs the check on a tag push only, so every refusal it can make is proved here, on each run.
+heading_gate() { "$ROOT/Scripts/check-release-heading.sh" "$1" --changelog "$2"; }
+EM="$(printf '\342\200\224')"
+heading_fixture() { printf '# Changelog\n\nIntro.\n\n%s\n\nBody.\n\n## 0.3.2 %s 2026-09-23\n' "$1" "$EM" > "$2"; }
+
+it "the tag v0.3.2 was cut from matches its own CHANGELOG's heading"
+git -C "$ROOT" show v0.3.2:CHANGELOG.md > "$TMP/changelog-v0.3.2" 2>/dev/null
+if OUT="$(heading_gate v0.3.2 "$TMP/changelog-v0.3.2" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the heading gate refused the CHANGELOG v0.3.2 shipped with"
+fi
+
+it "a heading naming another release, one with no date, or a hyphen for the dash is refused"
+MISSING=""
+for CASE in "## 0.3.2 $EM 2026-09-23|the top heading is" "## 0.4.0|is not" "## 0.4.0 - 2026-09-23|is not" \
+    "## Unreleased|the top heading is" "## 0.4.0 $EM soon|is not" "##$(printf '\t')0.4.0 $EM 2026-10-01|is not"; do
+    HEADING="${CASE%|*}"; REASON="${CASE##*|}"
+    heading_fixture "$HEADING" "$TMP/changelog-bad"
+    OUT="$(heading_gate v0.4.0 "$TMP/changelog-bad" 2>&1)"; GATE_RC=$?
+    { [ "$GATE_RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qF "$REASON"; } \
+        || MISSING="$MISSING [$HEADING: exit $GATE_RC, $OUT]"
+done
+heading_fixture "## 0.4.0 $EM 2026-10-01" "$TMP/changelog-good"
+if [ -n "$MISSING" ]; then
+    fail "not refused as expected:$MISSING"
+elif ! OUT="$(heading_gate v0.4.0 "$TMP/changelog-good" 2>&1)"; then
+    printf '%s\n' "$OUT"
+    fail "the same fixture with a dated 0.4.0 heading was refused, so the refusals are not about the heading"
+else
+    pass
+fi
+
+# SemVer 2.0.0 item 2: a version number must not contain leading zeroes.
+it "a tag that is not vX.Y.Z, or has a leading zero, cannot run the heading gate"
+MISSING=""
+heading_fixture "## 0.04.0 $EM 2026-10-01" "$TMP/changelog-zero"
+for CASE in "0.4.0|$TMP/changelog-good" "v0.04.0|$TMP/changelog-zero"; do
+    OUT="$(heading_gate "${CASE%|*}" "${CASE##*|}" 2>&1)"; GATE_RC=$?
+    [ "$GATE_RC" -eq 2 ] || MISSING="$MISSING [${CASE%|*}: exit $GATE_RC, $OUT]"
+done
+if [ -n "$MISSING" ]; then
+    fail "exited other than 2:$MISSING"
+else
+    pass
+fi
+
+printf '\nversion stamp gate\n'
+
+# The heading gate holds the tag to the heading; this one holds the stamped version to it, on every
+# run rather than on a tag push, so a release that forgot the constant fails before it is tagged.
+stamp_gate() { "$ROOT/Scripts/check-version-stamp.sh" --source "$1" --changelog "$2"; }
+stamp_fixture() { printf 'enum Aethergram {\n    static let name = "Aethergram"\n%s\n}\n' "$1" > "$2"; }
+
+# Proved on the package's own history first: 0.5.0 stamped 2.1.0.
+it "the 2.1.0 that v0.5.0 stamped under a 0.5.0 heading is refused"
+git -C "$ROOT" show v0.5.0:Sources/AethergramCore/Aethergram.swift > "$TMP/stamp-v0.5.0.swift" 2>/dev/null
+git -C "$ROOT" show v0.5.0:CHANGELOG.md > "$TMP/changelog-v0.5.0" 2>/dev/null
+OUT="$(stamp_gate "$TMP/stamp-v0.5.0.swift" "$TMP/changelog-v0.5.0" 2>&1)"; GATE_RC=$?
+if [ "$GATE_RC" -ne 1 ] || ! printf '%s\n' "$OUT" | grep -qF 'is 2.1.0, but the top heading is "## 0.5.0 '; then
+    printf '%s\n' "$OUT"
+    fail "the stamp gate exited $GATE_RC rather than 1, or did not name the two versions v0.5.0 shipped"
+else
+    pass
+fi
+
+# A heading's version is its first word, whole: one with a suffix or a fourth part names no release.
+it "a constant behind the heading, one ahead of it, or a heading naming no release is refused"
+MISSING=""
+heading_fixture "## Unreleased" "$TMP/changelog-unreleased"
+heading_fixture "## 0.4.0x $EM 2026-10-01" "$TMP/changelog-suffixed"
+heading_fixture "## 0.4.0.1 $EM 2026-10-01" "$TMP/changelog-four-part"
+# A tab after the hashes is still the top heading, so the 0.3.2 heading under it is not the one read.
+heading_fixture "$(printf '##\t0.4.0 %s 2026-10-01' "$EM")" "$TMP/changelog-tabbed"
+for CASE in "0.3.2|$TMP/changelog-good" "0.4.1|$TMP/changelog-good" "0.4.0|$TMP/changelog-unreleased" \
+    "0.4.0|$TMP/changelog-suffixed" "0.4.0|$TMP/changelog-four-part" "0.3.2|$TMP/changelog-tabbed" \
+    "0.04.0|$TMP/changelog-zero"; do
+    STAMP="${CASE%|*}"; AGAINST="${CASE##*|}"
+    stamp_fixture "    static let version = \"$STAMP\"" "$TMP/stamp-bad.swift"
+    OUT="$(stamp_gate "$TMP/stamp-bad.swift" "$AGAINST" 2>&1)"; GATE_RC=$?
+    { [ "$GATE_RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qF "is $STAMP, but the top heading is"; } \
+        || MISSING="$MISSING [$STAMP against ${AGAINST##*/}: exit $GATE_RC, $OUT]"
+done
+stamp_fixture '    static let version = "0.4.0"' "$TMP/stamp-good.swift"
+if [ -n "$MISSING" ]; then
+    fail "not refused as expected:$MISSING"
+elif ! OUT="$(stamp_gate "$TMP/stamp-good.swift" "$TMP/changelog-good" 2>&1)"; then
+    printf '%s\n' "$OUT"
+    fail "the same fixture stamping 0.4.0 under a 0.4.0 heading was refused, so the refusals are not about the version"
+else
+    pass
+fi
+
+# The commented case is the one that matters: the text of a declaration inside a comment, beside a
+# real one the literal form does not match, must not be read as the constant.
+it "a source with no constant, two of them, or one that is not a literal X.Y.Z cannot run the stamp gate"
+MISSING=""
+NL='
+'
+for DECLARATION in "" \
+    "    static let version = \"0.4.0\"$NL    static let version = \"0.4.1\"" \
+    "    /*$NL    static let version = \"0.4.0\"$NL    */$NL    public static let version = \"9.9.9\"" \
+    "    /*$NL    static let version = \"0.4.0\"$NL    */$NL    public static$(printf '\t')let version = \"9.9.9\"" \
+    '    public static let version = "0.4.0"' \
+    '    static let version = "0.4"' \
+    '    static let version = "\(major).4.0"' \
+    '    static var version: String { "0.4.0" }'; do
+    stamp_fixture "$DECLARATION" "$TMP/stamp-unreadable.swift"
+    OUT="$(stamp_gate "$TMP/stamp-unreadable.swift" "$TMP/changelog-good" 2>&1)"; GATE_RC=$?
+    [ "$GATE_RC" -eq 2 ] || MISSING="$MISSING [$DECLARATION: exit $GATE_RC, $OUT]"
+done
+if [ -n "$MISSING" ]; then
+    fail "exited other than 2:$MISSING"
+else
+    pass
+fi
+
+it "the working tree stamps the release its CHANGELOG's top heading names"
+if OUT="$("$ROOT/Scripts/check-version-stamp.sh" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "Scripts/check-version-stamp.sh refused the working tree"
+fi
+
+printf '\nadapter storage\n'
+
+# No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
+# build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
+# "could not search", which must not pass.
+disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(' "$1"; [ $? -eq 1 ]; }
+
+it "an adapter that writes to disk is refused"
+printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
+if disk_gate "$TMP/AdapterWrites.swift" > /dev/null; then
+    fail "an adapter writing its request body to a file passed"
+elif disk_gate "$TMP/no-such-adapter" > /dev/null 2>&1; then
+    fail "a search that read nothing passed"
+else
+    pass
+fi
+
+it "the adapter writes nothing to disk"
+if OUT="$(disk_gate "$ROOT/Sources/AethergramTelemetryDeck")"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the adapter names a file or defaults API"
+fi
+
+printf '\nroot package\n'
+
+# What the manifest reads: Linux has no CryptoKit, so there it brings swift-crypto.
+if [ "$(uname -s)" = Linux ]; then
+    AETHERGRAM_LINUX_TESTS=1
+    export AETHERGRAM_LINUX_TESTS
+fi
+
+FIXTURE="$ROOT/Tests/Fixtures/ConsumerHost"
+
+# A copy of the package to break on purpose, so a gate is watched refusing before it is trusted.
+# The consumer fixture is left out: it is no part of the package, and a local run may have left
+# its build directory in it.
+copy_package() {
+    mkdir -p "$1/Tests" && cp -R "$ROOT/Package.swift" "$ROOT/Sources" "$1/" || return 1
+    for _dir in "$ROOT"/Tests/*; do
+        [ "$_dir" = "$ROOT/Tests/Fixtures" ] || cp -R "$_dir" "$1/Tests/" || return 1
+    done
+}
+
+# `swift test` at the root must not run the fixture's suite as its own, or compile its sources.
+root_takes_fixture() { swift package --package-path "$1" describe 2>&1 | grep -q 'Tests/Fixtures\|ConsumerHost'; }
+
+it "the root package takes no target or source from the fixture"
+BAD="$TMP/root-takes-fixture"
+copy_package "$BAD"
+mkdir -p "$BAD/Tests/Fixtures" && cp -R "$FIXTURE" "$BAD/Tests/Fixtures/"
+rm -rf "$BAD/Tests/Fixtures/ConsumerHost/.build"
+printf 'package.targets.append(.target(name: "FixtureProbe", path: "Tests/Fixtures/ConsumerHost/Sources/ConsumerHostExtension"))\n' \
+    >> "$BAD/Package.swift"
+if ! root_takes_fixture "$BAD"; then
+    fail "a manifest with a target inside the fixture was not caught"
+elif root_takes_fixture "$ROOT"; then
+    swift package --package-path "$ROOT" describe | grep 'Tests/Fixtures\|ConsumerHost'
+    fail "the root package describes something under Tests/Fixtures"
+else
+    pass
+fi
+
+printf '\nswift test\n'
+
+# The sum of Swift Testing's summary lines: a toolchain that runs each test product separately
+# prints one per product, and a run that matched nothing says 0 or prints none.
+tests_run() { printf '%s\n' "$1" | sed -n 's/.*Test run with \([0-9][0-9]*\) tests\{0,1\} .*/\1/p' | awk '{ n += $1 } END { print n + 0 }'; }
+
+# A floor rather than an exact count: suites grow in parallel lanes, and a floor only fails when
+# tests go missing. Raise it when the suite grows; lower it only with the tests it lost named.
+ROOT_TESTS_FLOOR=200
+# The two tests over a background URLSession are not compiled on Linux, which has none.
+[ "$(uname -s)" = Linux ] && ROOT_TESTS_FLOOR=198
+root_ran_enough() { [ "$1" -eq 0 ] && [ "$(tests_run "$2")" -ge "$ROOT_TESTS_FLOOR" ] 2>/dev/null; }
+
+summary() { printf 'Test run with %s in 7 suites passed after 0.160 seconds.' "$1"; }
+it "a run that reports each test product separately counts every product's tests"
+SPLIT_RUN="$(summary "1 test")
+$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"
+if root_ran_enough 0 "$SPLIT_RUN"; then
+    pass
+else
+    fail "read $(tests_run "$SPLIT_RUN") tests from two summaries of 1 and $((ROOT_TESTS_FLOOR - 1))"
+fi
+
+it "a run one test short of the floor is refused"
+if root_ran_enough 0 "$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"; then
+    fail "a run of $((ROOT_TESTS_FLOOR - 1)) tests passed a floor of $ROOT_TESTS_FLOOR"
+else
+    pass
+fi
+
+it "a run that prints no summary counts no tests and fails the floor"
+NO_SUMMARY="warning: No matching test cases were run"
+if [ "$(tests_run "$NO_SUMMARY")" = 0 ] && ! root_ran_enough 0 "$NO_SUMMARY"; then
+    pass
+else
+    fail "read '$(tests_run "$NO_SUMMARY")' tests from a run with no summary"
+fi
+
+it "the package suite passes, running at least $ROOT_TESTS_FLOOR tests"
+swift test --package-path "$ROOT" > "$TMP/root-tests.log" 2>&1; GATE_RC=$?
+cat "$TMP/root-tests.log"
+OUT="$(cat "$TMP/root-tests.log")"
+if root_ran_enough "$GATE_RC" "$OUT"; then
+    pass
+else
+    fail "swift test exited $GATE_RC having run $(tests_run "$OUT") tests; ROOT_TESTS_FLOOR is $ROOT_TESTS_FLOOR"
+fi
+
+# After the full run, so the build is warm. It exits 0 having run nothing.
+it "a package run that executes no test is refused"
+OUT="$(swift test --package-path "$ROOT" --filter NoSuchTestProbe 2>&1)"; GATE_RC=$?
+if [ "$GATE_RC" -ne 0 ] || [ "$(tests_run "$OUT")" != 0 ]; then
+    printf '%s\n' "$OUT"
+    fail "the filtered run exited $GATE_RC or did not report 0 tests, so it proves nothing about the floor"
+elif root_ran_enough "$GATE_RC" "$OUT"; then
+    fail "a run of 0 tests passed the package suite's floor"
+else
+    pass
+fi
+
+if [ -n "$PORTABLE" ]; then
+    printf '\nnot run here, they need Xcode\n'
+    printf '  --    %s\n' 'API break' 'iOS builds' 'privacy manifest' 'watchOS build' 'consumer fixture'
+    finish
+fi
+
+# Everything from here on needs Xcode.
+
 # The api-break gate builds six versions of the package in a scratch directory of its own and shares
 # nothing with the gates below, so it runs beside them: it is half the time the checks take. Its
-# lines and its counts are read back before the suite, whose timed tests want the machine quiet.
+# lines and its counts are read back at the end. The suite is over by then, because its timed tests
+# want the machine quiet.
 #
 # Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
 # and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
@@ -584,16 +862,6 @@ else
     pass
 fi
 
-# A copy of the package to break on purpose, so a gate is watched refusing before it is trusted.
-# The consumer fixture is left out: it is no part of the package, and a local run may have left
-# its build directory in it.
-copy_package() {
-    mkdir -p "$1/Tests" && cp -R "$ROOT/Package.swift" "$ROOT/Sources" "$1/" || return 1
-    for _dir in "$ROOT"/Tests/*; do
-        [ "$_dir" = "$ROOT/Tests/Fixtures" ] || cp -R "$_dir" "$1/Tests/" || return 1
-    done
-}
-
 it "a core that imports the adapter is refused"
 BAD="$TMP/core-imports-adapter"
 copy_package "$BAD"
@@ -606,29 +874,6 @@ elif ! printf '%s\n' "$OUT" | grep -q 'AethergramTelemetryDeck'; then
     fail "the core build failed for a reason other than the import"
 else
     pass
-fi
-
-# No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
-# build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
-# "could not search", which must not pass.
-disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(' "$1"; [ $? -eq 1 ]; }
-
-it "an adapter that writes to disk is refused"
-printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
-if disk_gate "$TMP/AdapterWrites.swift" > /dev/null; then
-    fail "an adapter writing its request body to a file passed"
-elif disk_gate "$TMP/no-such-adapter" > /dev/null 2>&1; then
-    fail "a search that read nothing passed"
-else
-    pass
-fi
-
-it "the adapter writes nothing to disk"
-if OUT="$(disk_gate "$ROOT/Sources/AethergramTelemetryDeck")"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the adapter names a file or defaults API"
 fi
 
 it "the iOS arm, the release arm, and extension-unsafe API are each compiled"
@@ -685,7 +930,6 @@ printf '\nconsumer fixture\n'
 # A package of its own that depends on this one by path and imports the umbrella alone, in a module
 # with no upcoming-feature flag: it compiles what a host writes. The build goes to a scratch path,
 # never into the tree.
-FIXTURE="$ROOT/Tests/Fixtures/ConsumerHost"
 fixture_gate() { ios_build "$1" "$2" --target ConsumerHostExtension; }
 
 it "the fixture builds for iOS release as extension-safe"
@@ -709,153 +953,6 @@ else
     pass
 fi
 
-# `swift test` at the root must not run the fixture's suite as its own, or compile its sources.
-root_takes_fixture() { swift package --package-path "$1" describe 2>&1 | grep -q 'Tests/Fixtures\|ConsumerHost'; }
-
-it "the root package takes no target or source from the fixture"
-BAD="$TMP/root-takes-fixture"
-copy_package "$BAD"
-mkdir -p "$BAD/Tests/Fixtures" && cp -R "$FIXTURE" "$BAD/Tests/Fixtures/"
-rm -rf "$BAD/Tests/Fixtures/ConsumerHost/.build"
-printf 'package.targets.append(.target(name: "FixtureProbe", path: "Tests/Fixtures/ConsumerHost/Sources/ConsumerHostExtension"))\n' \
-    >> "$BAD/Package.swift"
-if ! root_takes_fixture "$BAD"; then
-    fail "a manifest with a target inside the fixture was not caught"
-elif root_takes_fixture "$ROOT"; then
-    swift package --package-path "$ROOT" describe | grep 'Tests/Fixtures\|ConsumerHost'
-    fail "the root package describes something under Tests/Fixtures"
-else
-    pass
-fi
-
-printf '\nrelease heading gate\n'
-
-# CI runs the check on a tag push only, so every refusal it can make is proved here, on each run.
-heading_gate() { "$ROOT/Scripts/check-release-heading.sh" "$1" --changelog "$2"; }
-EM="$(printf '\342\200\224')"
-heading_fixture() { printf '# Changelog\n\nIntro.\n\n%s\n\nBody.\n\n## 0.3.2 %s 2026-09-23\n' "$1" "$EM" > "$2"; }
-
-it "the tag v0.3.2 was cut from matches its own CHANGELOG's heading"
-git -C "$ROOT" show v0.3.2:CHANGELOG.md > "$TMP/changelog-v0.3.2" 2>/dev/null
-if OUT="$(heading_gate v0.3.2 "$TMP/changelog-v0.3.2" 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the heading gate refused the CHANGELOG v0.3.2 shipped with"
-fi
-
-it "a heading naming another release, one with no date, or a hyphen for the dash is refused"
-MISSING=""
-for CASE in "## 0.3.2 $EM 2026-09-23|the top heading is" "## 0.4.0|is not" "## 0.4.0 - 2026-09-23|is not" \
-    "## Unreleased|the top heading is" "## 0.4.0 $EM soon|is not" "##$(printf '\t')0.4.0 $EM 2026-10-01|is not"; do
-    HEADING="${CASE%|*}"; REASON="${CASE##*|}"
-    heading_fixture "$HEADING" "$TMP/changelog-bad"
-    OUT="$(heading_gate v0.4.0 "$TMP/changelog-bad" 2>&1)"; GATE_RC=$?
-    { [ "$GATE_RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qF "$REASON"; } \
-        || MISSING="$MISSING [$HEADING: exit $GATE_RC, $OUT]"
-done
-heading_fixture "## 0.4.0 $EM 2026-10-01" "$TMP/changelog-good"
-if [ -n "$MISSING" ]; then
-    fail "not refused as expected:$MISSING"
-elif ! OUT="$(heading_gate v0.4.0 "$TMP/changelog-good" 2>&1)"; then
-    printf '%s\n' "$OUT"
-    fail "the same fixture with a dated 0.4.0 heading was refused, so the refusals are not about the heading"
-else
-    pass
-fi
-
-# SemVer 2.0.0 item 2: a version number must not contain leading zeroes.
-it "a tag that is not vX.Y.Z, or has a leading zero, cannot run the heading gate"
-MISSING=""
-heading_fixture "## 0.04.0 $EM 2026-10-01" "$TMP/changelog-zero"
-for CASE in "0.4.0|$TMP/changelog-good" "v0.04.0|$TMP/changelog-zero"; do
-    OUT="$(heading_gate "${CASE%|*}" "${CASE##*|}" 2>&1)"; GATE_RC=$?
-    [ "$GATE_RC" -eq 2 ] || MISSING="$MISSING [${CASE%|*}: exit $GATE_RC, $OUT]"
-done
-if [ -n "$MISSING" ]; then
-    fail "exited other than 2:$MISSING"
-else
-    pass
-fi
-
-printf '\nversion stamp gate\n'
-
-# The heading gate holds the tag to the heading; this one holds the stamped version to it, on every
-# run rather than on a tag push, so a release that forgot the constant fails before it is tagged.
-stamp_gate() { "$ROOT/Scripts/check-version-stamp.sh" --source "$1" --changelog "$2"; }
-stamp_fixture() { printf 'enum Aethergram {\n    static let name = "Aethergram"\n%s\n}\n' "$1" > "$2"; }
-
-# Proved on the package's own history first: 0.5.0 stamped 2.1.0.
-it "the 2.1.0 that v0.5.0 stamped under a 0.5.0 heading is refused"
-git -C "$ROOT" show v0.5.0:Sources/AethergramCore/Aethergram.swift > "$TMP/stamp-v0.5.0.swift" 2>/dev/null
-git -C "$ROOT" show v0.5.0:CHANGELOG.md > "$TMP/changelog-v0.5.0" 2>/dev/null
-OUT="$(stamp_gate "$TMP/stamp-v0.5.0.swift" "$TMP/changelog-v0.5.0" 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 1 ] || ! printf '%s\n' "$OUT" | grep -qF 'is 2.1.0, but the top heading is "## 0.5.0 '; then
-    printf '%s\n' "$OUT"
-    fail "the stamp gate exited $GATE_RC rather than 1, or did not name the two versions v0.5.0 shipped"
-else
-    pass
-fi
-
-# A heading's version is its first word, whole: one with a suffix or a fourth part names no release.
-it "a constant behind the heading, one ahead of it, or a heading naming no release is refused"
-MISSING=""
-heading_fixture "## Unreleased" "$TMP/changelog-unreleased"
-heading_fixture "## 0.4.0x $EM 2026-10-01" "$TMP/changelog-suffixed"
-heading_fixture "## 0.4.0.1 $EM 2026-10-01" "$TMP/changelog-four-part"
-# A tab after the hashes is still the top heading, so the 0.3.2 heading under it is not the one read.
-heading_fixture "$(printf '##\t0.4.0 %s 2026-10-01' "$EM")" "$TMP/changelog-tabbed"
-for CASE in "0.3.2|$TMP/changelog-good" "0.4.1|$TMP/changelog-good" "0.4.0|$TMP/changelog-unreleased" \
-    "0.4.0|$TMP/changelog-suffixed" "0.4.0|$TMP/changelog-four-part" "0.3.2|$TMP/changelog-tabbed" \
-    "0.04.0|$TMP/changelog-zero"; do
-    STAMP="${CASE%|*}"; AGAINST="${CASE##*|}"
-    stamp_fixture "    static let version = \"$STAMP\"" "$TMP/stamp-bad.swift"
-    OUT="$(stamp_gate "$TMP/stamp-bad.swift" "$AGAINST" 2>&1)"; GATE_RC=$?
-    { [ "$GATE_RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -qF "is $STAMP, but the top heading is"; } \
-        || MISSING="$MISSING [$STAMP against ${AGAINST##*/}: exit $GATE_RC, $OUT]"
-done
-stamp_fixture '    static let version = "0.4.0"' "$TMP/stamp-good.swift"
-if [ -n "$MISSING" ]; then
-    fail "not refused as expected:$MISSING"
-elif ! OUT="$(stamp_gate "$TMP/stamp-good.swift" "$TMP/changelog-good" 2>&1)"; then
-    printf '%s\n' "$OUT"
-    fail "the same fixture stamping 0.4.0 under a 0.4.0 heading was refused, so the refusals are not about the version"
-else
-    pass
-fi
-
-# The commented case is the one that matters: the text of a declaration inside a comment, beside a
-# real one the literal form does not match, must not be read as the constant.
-it "a source with no constant, two of them, or one that is not a literal X.Y.Z cannot run the stamp gate"
-MISSING=""
-NL='
-'
-for DECLARATION in "" \
-    "    static let version = \"0.4.0\"$NL    static let version = \"0.4.1\"" \
-    "    /*$NL    static let version = \"0.4.0\"$NL    */$NL    public static let version = \"9.9.9\"" \
-    "    /*$NL    static let version = \"0.4.0\"$NL    */$NL    public static$(printf '\t')let version = \"9.9.9\"" \
-    '    public static let version = "0.4.0"' \
-    '    static let version = "0.4"' \
-    '    static let version = "\(major).4.0"' \
-    '    static var version: String { "0.4.0" }'; do
-    stamp_fixture "$DECLARATION" "$TMP/stamp-unreadable.swift"
-    OUT="$(stamp_gate "$TMP/stamp-unreadable.swift" "$TMP/changelog-good" 2>&1)"; GATE_RC=$?
-    [ "$GATE_RC" -eq 2 ] || MISSING="$MISSING [$DECLARATION: exit $GATE_RC, $OUT]"
-done
-if [ -n "$MISSING" ]; then
-    fail "exited other than 2:$MISSING"
-else
-    pass
-fi
-
-it "the working tree stamps the release its CHANGELOG's top heading names"
-if OUT="$("$ROOT/Scripts/check-version-stamp.sh" 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "Scripts/check-version-stamp.sh refused the working tree"
-fi
-
 printf '\napi-break gate\n'
 wait "$API_PID"
 cat "$TMP/api-checks.log"
@@ -868,63 +965,4 @@ else
     fail "it stopped before it counted its results"
 fi
 
-printf '\nswift test\n'
-
-# The sum of Swift Testing's summary lines: a toolchain that runs each test product separately
-# prints one per product, and a run that matched nothing says 0 or prints none.
-tests_run() { printf '%s\n' "$1" | sed -n 's/.*Test run with \([0-9][0-9]*\) tests\{0,1\} .*/\1/p' | awk '{ n += $1 } END { print n + 0 }'; }
-
-# A floor rather than an exact count: suites grow in parallel lanes, and a floor only fails when
-# tests go missing. Raise it when the suite grows; lower it only with the tests it lost named.
-ROOT_TESTS_FLOOR=200
-root_ran_enough() { [ "$1" -eq 0 ] && [ "$(tests_run "$2")" -ge "$ROOT_TESTS_FLOOR" ] 2>/dev/null; }
-
-summary() { printf 'Test run with %s in 7 suites passed after 0.160 seconds.' "$1"; }
-it "a run that reports each test product separately counts every product's tests"
-SPLIT_RUN="$(summary "1 test")
-$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"
-if root_ran_enough 0 "$SPLIT_RUN"; then
-    pass
-else
-    fail "read $(tests_run "$SPLIT_RUN") tests from two summaries of 1 and $((ROOT_TESTS_FLOOR - 1))"
-fi
-
-it "a run one test short of the floor is refused"
-if root_ran_enough 0 "$(summary "$((ROOT_TESTS_FLOOR - 1)) tests")"; then
-    fail "a run of $((ROOT_TESTS_FLOOR - 1)) tests passed a floor of $ROOT_TESTS_FLOOR"
-else
-    pass
-fi
-
-it "a run that prints no summary counts no tests and fails the floor"
-NO_SUMMARY="warning: No matching test cases were run"
-if [ "$(tests_run "$NO_SUMMARY")" = 0 ] && ! root_ran_enough 0 "$NO_SUMMARY"; then
-    pass
-else
-    fail "read '$(tests_run "$NO_SUMMARY")' tests from a run with no summary"
-fi
-
-it "the package suite passes, running at least $ROOT_TESTS_FLOOR tests"
-swift test --package-path "$ROOT" > "$TMP/root-tests.log" 2>&1; GATE_RC=$?
-cat "$TMP/root-tests.log"
-OUT="$(cat "$TMP/root-tests.log")"
-if root_ran_enough "$GATE_RC" "$OUT"; then
-    pass
-else
-    fail "swift test exited $GATE_RC having run $(tests_run "$OUT") tests; ROOT_TESTS_FLOOR is $ROOT_TESTS_FLOOR"
-fi
-
-# After the full run, so the build is warm. It exits 0 having run nothing.
-it "a package run that executes no test is refused"
-OUT="$(swift test --package-path "$ROOT" --filter NoSuchTestProbe 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -ne 0 ] || [ "$(tests_run "$OUT")" != 0 ]; then
-    printf '%s\n' "$OUT"
-    fail "the filtered run exited $GATE_RC or did not report 0 tests, so it proves nothing about the floor"
-elif root_ran_enough "$GATE_RC" "$OUT"; then
-    fail "a run of 0 tests passed the package suite's floor"
-else
-    pass
-fi
-
-printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
-[ "$FAIL" -eq 0 ]
+finish
