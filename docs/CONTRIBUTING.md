@@ -62,6 +62,7 @@ which stands in for CryptoKit there. The gates, in order. These need no Apple to
 | Release heading | `Scripts/check-release-heading.sh` refuses a heading that names another release, has no date, or uses a hyphen for the dash |
 | Version stamp | `Scripts/check-version-stamp.sh` refuses a tree whose `Aethergram.version`, the `sdk.version` every signal carries, is not the version in `CHANGELOG.md`'s top heading. The release heading gate holds that heading to the tag, so the three agree on a release |
 | Adapter storage | The adapter's source names none of the common file and defaults APIs, because no erase reaches what it would write. It is a search for the names, so review still has to catch another way |
+| Privacy manifest | `PrivacyInfo.xcprivacy` declares Product Interaction and Device ID, neither linked nor used for tracking, for analytics alone, and no tracking, tracking domain, or required-reason API. |
 | Root package | The package takes no target or source from the consumer fixture |
 | Suite | `swift test` passes and runs at least `ROOT_TESTS_FLOOR` tests |
 
@@ -70,7 +71,7 @@ These need Xcode, and `--portable` stops before them:
 | Gate | What it holds |
 |---|---|
 | iOS builds | The package for iOS in release as extension-safe (`-application-extension`), and the core alone with no adapter in reach |
-| Privacy manifest | `PrivacyInfo.xcprivacy` declares Product Interaction and Device ID, neither linked nor used for tracking, for analytics alone, and no tracking, tracking domain, or required-reason API. The iOS build ships it unchanged in the adapter's bundle, and no other bundle carries one |
+| Bundled manifest | The iOS build ships `PrivacyInfo.xcprivacy` unchanged in the adapter's bundle, and no other bundle carries one |
 | watchOS build | The package builds for watchOS in release at its declared floor, watchOS 11 |
 | Consumer fixture | `Tests/Fixtures/ConsumerHost`, a package that imports the umbrella alone with no upcoming-feature flag, builds for iOS as extension-safe |
 | API break | The working tree's public API, diffed against the last release tag before HEAD, breaks nothing the release in `CHANGELOG.md`'s top heading may break: nothing in a patch or a minor, anything in a major. It runs beside the builds, because it takes as long as they do |
