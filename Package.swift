@@ -64,3 +64,12 @@ let package = Package(
         )
     ]
 )
+
+// No host resolves this. The package's own tests also run on Linux, which has no CryptoKit, and
+// Scripts/run-checks.sh sets the variable there. `#if os(Linux)` would not do: a tool that updates a
+// host's Package.resolved on Linux, as Dependabot does, compiles this manifest too.
+if Context.environment["AETHERGRAM_LINUX_TESTS"] != nil {
+    package.dependencies.append(.package(url: "https://github.com/apple/swift-crypto.git", from: "5.0.0"))
+    package.targets.first { $0.name == "AethergramTelemetryDeck" }?
+        .dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
+}

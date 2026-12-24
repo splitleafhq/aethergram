@@ -1,8 +1,12 @@
 #!/bin/sh
-# The gate (repo standard E5): everything CI's suite job runs, which is Scripts/run-checks.sh.
-# Run it before a push (by hand without a shared pre-push hook), with HEAD at the pushed commit, so
-# a release tag being pushed points at HEAD: each v* tag there must match this commit's CHANGELOG heading, the check CI
-# runs on a tag push.
+# The gate (repo standard E5): every check this repository has.
+#
+#   Scripts/check               all of it; needs Xcode. What to run before a push
+#   Scripts/check --portable    what needs no Apple tool, which is what CI runs on Linux
+#
+# Run it with HEAD at the pushed commit (by hand without a shared pre-push hook), so a release tag
+# being pushed points at HEAD: each v* tag there must match this commit's CHANGELOG heading, the
+# check CI runs on a tag push.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 for TAG in $(git tag --points-at HEAD --list 'v*'); do

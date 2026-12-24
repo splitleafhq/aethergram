@@ -1,5 +1,7 @@
 import Foundation
-import os
+#if canImport(os)
+    import os
+#endif
 
 /// Durable backing for the pending-signal queue.
 ///
@@ -180,6 +182,8 @@ public struct FileSignalQueueStorage: SignalQueueStorage {
         do {
             return try operation()
         } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            // On Linux the cast goes by the code alone, so another domain's error can get this far.
+            guard (error as NSError).domain == NSCocoaErrorDomain else { throw error }
             return nil
         }
     }

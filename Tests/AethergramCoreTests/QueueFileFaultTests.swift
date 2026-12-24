@@ -281,15 +281,15 @@ struct QueueFileFaultTests {
         #expect(try freshLoad(directory).map(\.name) == ["granted"])
     }
 
-    // MARK: Files past the limit
+    // MARK: Files at the limit
 
-    /// Restore trims oldest-first to the limit in force and writes the trim
-    /// back; a file within the limit is left as it was written until the next
-    /// write.
-    @Test("A restored queue file keeps its newest signals up to the limit", arguments: [3, 5])
-    func restoreKeepsTheNewestUpToTheLimit(count: Int) async throws {
+    /// A file within the limit is left as it was written until the next write.
+    /// One past it is trimmed and written back, which
+    /// `restoredQueuePastTheCapLosesItsOldest` checks.
+    @Test("A restored queue file at the limit is kept whole and not written again")
+    func restoreLeavesAQueueAtTheLimit() async throws {
         let directory = try #require(TestTempDirectory.url)
-        let names = (0 ..< count).map { "old.\($0)" }
+        let names = (0 ..< 3).map { "old.\($0)" }
         try JSONEncoder().encode(names.map { signal($0) }).write(to: directory.appendingPathComponent(queueFilename))
         let operations = FaultingFileOperations()
         let transport = SpyTransport(defaultOutcome: .retryable(reason: "held"))
@@ -303,10 +303,9 @@ struct QueueFileFaultTests {
         await recorder.flushAndWait()
         await recorder.writer.awaitPendingWrites()
 
-        let kept = Array(names.suffix(3))
-        #expect(transport.batches.first?.signals.map(\.name) == kept)
-        #expect(try freshLoad(directory).map(\.name) == kept)
-        #expect(operations.writes == (count > 3 ? [.createDirectory, .replace] : []))
+        #expect(transport.batches.first?.signals.map(\.name) == names)
+        #expect(try freshLoad(directory).map(\.name) == names)
+        #expect(operations.writes.isEmpty)
     }
 }
 

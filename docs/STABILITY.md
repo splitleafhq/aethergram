@@ -134,7 +134,8 @@ Depend on a release tag. `main` is a moving target. What each release changed is
 
 iOS 18, macOS 15, and watchOS 11, Swift tools 6.3, language mode 6. Raising a platform floor or
 the tools version is a major release, because a host that cannot build it cannot use it. watchOS is
-built at its floor by the checks, not tested: the suite runs on macOS. macOS is a build
+built at its floor by the checks, not tested: the suite runs on macOS and Linux. Linux only runs this
+package's tests and is not a supported platform. macOS is a build
 and test host, not a shipping channel: `EnvironmentSnapshot` reports every macOS run as `dev`, so
 `TelemetryDeckConfiguration.testPartition(for:)` puts every macOS install in the test partition,
 and a macOS host that ships must supply `isTestMode` itself.
@@ -151,4 +152,5 @@ in its own manifest, and its App Store answers cover everything the app sends.
 ## Dependencies
 
 None, and that is a contract rather than a current state. A release that added one would not be a
-release of this package.
+release of this package. The package's own tests on Linux use Apple's swift-crypto, which the
+manifest adds for that run alone, so no host resolves it.

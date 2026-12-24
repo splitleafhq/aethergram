@@ -1,17 +1,28 @@
 #!/bin/sh
-# Aethergram repo checks. The gates run in the order a failure is cheapest to read.
+# Aethergram repo checks.
 #
-#   Scripts/run-checks.sh    offline, no network; needs the release tags, so not a shallow clone
+#   Scripts/run-checks.sh               every gate; needs Xcode
+#   Scripts/run-checks.sh --portable    the gates that need no Apple tool, which is what CI runs on Linux
+#
+# Both need the release tags, so not a shallow clone. Neither needs the network, except that Linux
+# fetches swift-crypto.
 #
 # The leak scan runs first because it is milliseconds and its failure is about what is committed
 # rather than what the code does. The commit-message gate is proved next on known-bad input, since
-# a gate that never fires looks exactly like one that passes. The build gates compile what the suite
-# cannot reach, the consumer fixture compiles what a host writes, the api-break gate holds
-# the public API to what the release being prepared may change, the release heading gate is proved
+# a gate that never fires looks exactly like one that passes. The release heading gate is proved
 # on the refusals a tag push would make, the version stamp gate holds the version a signal carries
-# to that heading, and `swift test` is the correctness gate.
+# to that heading, and `swift test` is the correctness gate. Then the gates only a Mac can run: the
+# build gates compile what the suite cannot reach, the consumer fixture compiles what a host writes,
+# and the api-break gate holds the public API to what the release being prepared may change.
 
 set -u
+
+PORTABLE=""
+case "${1:-}" in
+    "") ;;
+    --portable) PORTABLE=1 ;;
+    *) printf 'usage: run-checks.sh [--portable]\n' >&2; exit 2 ;;
+esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -19,11 +30,17 @@ PASS=0
 FAIL=0
 CURRENT=""
 
-it() { CURRENT="$1"; }
+it() { CURRENT="$1"; STARTED="$(date +%s)"; }
+took() { echo "$(($(date +%s) - STARTED)) s"; }
 # Count first, print second. A printf that fails to write -- a full disk, a closed pipe -- must
 # still leave FAIL nonzero, or a real failure becomes exit 0 on the run a release gates on.
-pass() { PASS=$((PASS + 1)); printf '  ok    %s\n' "$CURRENT"; }
-fail() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n         %s\n' "$CURRENT" "$1"; }
+pass() { PASS=$((PASS + 1)); printf '  ok    %s (%s)\n' "$CURRENT" "$(took)"; }
+fail() { FAIL=$((FAIL + 1)); printf '  FAIL  %s (%s)\n         %s\n' "$CURRENT" "$(took)" "$1"; }
+finish() {
+    printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+    [ "$FAIL" -eq 0 ]
+    exit
+}
 
 printf '\nleak scan\n'
 
@@ -364,370 +381,6 @@ else
     fail "the diff a verbose commit appends was scanned"
 fi
 
-# The api-break gate builds six versions of the package in a scratch directory of its own and shares
-# nothing with the gates below, so it runs beside them: it is half the time the checks take. Its
-# lines and its counts are read back before the suite, whose timed tests want the machine quiet.
-#
-# Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
-# and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
-API="$TMP/api"
-api_gate() { "$ROOT/Scripts/check-api-breaks.sh" --scratch "$API" "$@"; }
-api_checks() {
-    it "the break 0.3.0 made is refused when declared a patch"
-    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.2.2 2>&1)"; GATE_RC=$?
-    if [ "$GATE_RC" -ne 1 ]; then
-        printf '%s\n' "$OUT"
-        fail "the gate exited $GATE_RC rather than 1 on a break declared a patch"
-    elif ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed' \
-        || ! printf '%s\n' "$OUT" | grep -q 'Signal.init(name:parameters:floatValue:recordedAt:) has been removed'; then
-        printf '%s\n' "$OUT"
-        fail "the gate refused without naming the removed property and initializer"
-    else
-        pass
-    fi
-
-    it "the same break passes, and is still listed, when declared a 0.x minor"
-    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
-    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed'; then
-        printf '%s\n' "$OUT"
-        fail "the gate exited $GATE_RC or did not list the break a minor may make"
-    else
-        pass
-    fi
-
-    it "a commit tagged for its release is compared with the release before it"
-    OUT="$(api_gate --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
-    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
-        printf '%s\n' "$OUT"
-        fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
-    else
-        pass
-    fi
-
-    it "a patch that moved nothing reports no break"
-    OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
-    if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
-        printf '%s\n' "$OUT"
-        fail "the gate exited $GATE_RC or found a break between 0.3.1 and 0.3.2"
-    else
-        pass
-    fi
-
-    it "the working tree breaks nothing its CHANGELOG entry does not allow"
-    if OUT="$(api_gate 2>&1)"; then
-        printf '%s\n' "$OUT" | sed 's/^/        /'
-        pass
-    else
-        printf '%s\n' "$OUT"
-        fail "Scripts/check-api-breaks.sh refused the working tree against the last release"
-    fi
-}
-(
-    PASS=0
-    FAIL=0
-    api_checks
-    printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/api-counts"
-) > "$TMP/api-checks.log" 2>&1 &
-API_PID=$!
-
-printf '\nbuild gates\n'
-
-# `swift test` compiles the host in debug, so the iOS arms, the release arm of `#if DEBUG`, and
-# extension safety are proved here instead: an iOS release build with -application-extension, which
-# a host's widget or share extension links under. Warnings stay non-fatal until the known iOS 18
-# deprecation in EnvironmentSnapshot.swift is gone; -warnings-as-errors waits on that.
-IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)" || IOS_SDK=""
-ios_build() {
-    _pkg="$1"; _scratch="$2"; shift 2
-    [ -n "$IOS_SDK" ] || { printf 'xcrun found no iphoneos SDK\n'; return 1; }
-    swift build --package-path "$_pkg" --scratch-path "$_scratch" \
-        -c release --triple arm64-apple-ios18.0 --sdk "$IOS_SDK" -Xswiftc -application-extension \
-        --explicit-target-dependency-import-check error "$@"
-}
-# The core alone, into a scratch path that has never held the adapter's module, so the build proves
-# the core compiles with no adapter in reach rather than finding one left over from a full build.
-core_gate() { ios_build "$1" "$2" --target AethergramCore; }
-package_gate() { ios_build "$1" "$2" --target Aethergram; }
-
-it "the core builds for iOS release with no adapter in reach"
-if OUT="$(core_gate "$ROOT" "$TMP/ios" 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the core did not build alone for iOS release"
-fi
-
-it "the package builds for iOS release as extension-safe"
-if OUT="$(package_gate "$ROOT" "$TMP/ios" 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the package did not build for iOS release with -application-extension"
-fi
-
-# Apple reads an SDK's manifest out of the bundle it ships in, so it is checked where the build put
-# it rather than only where it is committed. Apple's "collect" is transmitting off the device: the
-# adapter transmits and the core never does, so the declaration ships in the adapter's bundle alone.
-MANIFEST="Sources/AethergramTelemetryDeck/PrivacyInfo.xcprivacy"
-ADAPTER_BUNDLE="Aethergram_AethergramTelemetryDeck.bundle"
-
-# `raw` prints a bool as true or false, an array as its count, and a dictionary as its keys sorted,
-# one a line; `-expect` refuses a value of another type, so a string "false" is not a bool.
-plist_raw() { plutil -extract "$2" raw -expect "$3" -o - "$1" 2>/dev/null; }
-
-# Every reason a manifest is not the adapter's declaration, one a line; nothing when it is. The
-# declaration is TelemetryDeck's SDK's at 2.14.1, which sends the same hashed identifier. That SDK's
-# UserDefaults reason covers its own reads; this package calls no required-reason API.
-manifest_refusals() {
-    _m="$1"
-    [ -f "$_m" ] || { printf 'no file\n'; return; }
-    plutil -lint "$_m" >/dev/null 2>&1 || { printf 'not a valid property list\n'; return; }
-    # A key path cannot name the root, so its keys are read from a copy nested one level down.
-    _root="$TMP/manifest-root.plist"
-    rm -f "$_root"
-    _keys="$(plutil -create xml1 "$_root" \
-        && plutil -insert m -json "$(plutil -convert json -o - "$_m")" "$_root" \
-        && plist_raw "$_root" m dictionary)"
-    [ "$_keys" = "$(printf '%s\n' NSPrivacyAccessedAPITypes NSPrivacyCollectedDataTypes \
-        NSPrivacyTracking NSPrivacyTrackingDomains)" ] \
-        || printf 'the top-level keys are [%s]\n' "$(printf '%s' "$_keys" | tr '\n' ' ')"
-    [ "$(plist_raw "$_m" NSPrivacyTracking bool)" = false ] || printf 'NSPrivacyTracking is not false\n'
-    [ "$(plist_raw "$_m" NSPrivacyTrackingDomains array)" = 0 ] \
-        || printf 'NSPrivacyTrackingDomains is not an empty array\n'
-    [ "$(plist_raw "$_m" NSPrivacyAccessedAPITypes array)" = 0 ] \
-        || printf 'NSPrivacyAccessedAPITypes is not an empty array\n'
-    _count="$(plist_raw "$_m" NSPrivacyCollectedDataTypes array)"
-    [ "$_count" = 2 ] \
-        || printf 'NSPrivacyCollectedDataTypes holds %s types rather than 2\n' "${_count:-no array of}"
-    _i=0
-    _types=""
-    while [ "$_i" -lt "${_count:-0}" ]; do
-        _e="NSPrivacyCollectedDataTypes.$_i"
-        _t="$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataType" string)"
-        [ -n "$_t" ] || _t="entry $_i"
-        [ "$(plist_raw "$_m" "$_e" dictionary)" = "$(printf '%s\n' NSPrivacyCollectedDataType \
-            NSPrivacyCollectedDataTypeLinked NSPrivacyCollectedDataTypePurposes \
-            NSPrivacyCollectedDataTypeTracking)" ] \
-            || printf '%s: the keys are not exactly the four a collected type declares\n' "$_t"
-        [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypeLinked" bool)" = false ] \
-            || printf '%s: NSPrivacyCollectedDataTypeLinked is not false\n' "$_t"
-        [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypeTracking" bool)" = false ] \
-            || printf '%s: NSPrivacyCollectedDataTypeTracking is not false\n' "$_t"
-        { [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypePurposes" array)" = 1 ] \
-            && [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypePurposes.0" string)" \
-                = NSPrivacyCollectedDataTypePurposeAnalytics ]; } \
-            || printf '%s: NSPrivacyCollectedDataTypePurposes is not analytics alone\n' "$_t"
-        _types="$_types$_t
-"
-        _i=$((_i + 1))
-    done
-    [ "$(printf '%s' "$_types" | LC_ALL=C sort)" = "$(printf '%s\n' NSPrivacyCollectedDataTypeDeviceID \
-        NSPrivacyCollectedDataTypeProductInteraction)" ] \
-        || printf 'the types are [%s] rather than Device ID and Product Interaction once each\n' \
-            "$(printf '%s' "$_types" | paste -s -d ' ' -)"
-}
-
-it "a malformed privacy manifest is refused"
-printf '<?xml version="1.0"?>\n<plist version="1.0"><dict><key>NSPrivacyTracking</key></dict>\n' > "$TMP/bad.xcprivacy"
-if plutil -lint "$TMP/bad.xcprivacy" >/dev/null 2>&1; then
-    fail "plutil accepted a manifest with no closing plist element and a key with no value"
-else
-    pass
-fi
-
-it "a manifest declaring a linked type, or a type beyond the two, is refused"
-# Copies of the committed manifest, each broken one way, so each refusal is read for its own reason.
-if [ -n "$(manifest_refusals "$ROOT/$MANIFEST")" ]; then
-    fail "$MANIFEST is itself refused, so refusing a copy of it proves nothing"
-else
-    cp "$ROOT/$MANIFEST" "$TMP/linked.xcprivacy"
-    plutil -replace NSPrivacyCollectedDataTypes.0.NSPrivacyCollectedDataTypeLinked -bool YES "$TMP/linked.xcprivacy"
-    cp "$ROOT/$MANIFEST" "$TMP/extra.xcprivacy"
-    plutil -insert NSPrivacyCollectedDataTypes -json '{"NSPrivacyCollectedDataType":
-        "NSPrivacyCollectedDataTypePurchaseHistory", "NSPrivacyCollectedDataTypeLinked": false,
-        "NSPrivacyCollectedDataTypeTracking": false,
-        "NSPrivacyCollectedDataTypePurposes": ["NSPrivacyCollectedDataTypePurposeAnalytics"]}' \
-        -append "$TMP/extra.xcprivacy"
-    LINKED="$(manifest_refusals "$TMP/linked.xcprivacy")"
-    EXTRA="$(manifest_refusals "$TMP/extra.xcprivacy")"
-    if ! printf '%s\n' "$LINKED" | grep -q 'NSPrivacyCollectedDataTypeLinked is not false'; then
-        fail "a type marked linked was not refused as linked: [${LINKED:-accepted}]"
-    elif ! printf '%s\n' "$EXTRA" | grep -q 'holds 3 types rather than 2'; then
-        fail "a third type was not refused as one beyond the two: [${EXTRA:-accepted}]"
-    else
-        pass
-    fi
-fi
-
-it "the privacy manifest declares no linked, tracking, or extra type, and no tracking or required-reason API"
-REFUSALS="$(manifest_refusals "$ROOT/$MANIFEST")"
-if [ -n "$REFUSALS" ]; then
-    fail "$MANIFEST is not the declaration the adapter makes:
-$(printf '%s\n' "$REFUSALS" | sed 's/^/           /')"
-else
-    pass
-fi
-
-it "the privacy manifest ships in the adapter's iOS bundle, and no other bundle carries one"
-SOURCED="$(cd "$ROOT" && find Sources -name '*.xcprivacy')"
-BUNDLED="$(find "$TMP/ios" -path "*/$ADAPTER_BUNDLE/PrivacyInfo.xcprivacy" 2>/dev/null | head -n 1)"
-ELSEWHERE="$(find "$TMP/ios" -name '*.xcprivacy' ! -path "*/$ADAPTER_BUNDLE/*" 2>/dev/null)"
-if [ "$SOURCED" != "$MANIFEST" ]; then
-    fail "Sources holds [$(printf '%s' "$SOURCED" | tr '\n' ' ')] rather than $MANIFEST alone"
-elif [ -z "$BUNDLED" ]; then
-    fail "the iOS build produced no $ADAPTER_BUNDLE carrying PrivacyInfo.xcprivacy"
-elif ! cmp -s "$ROOT/$MANIFEST" "$BUNDLED"; then
-    fail "the bundled manifest differs from $MANIFEST"
-elif [ -n "$ELSEWHERE" ]; then
-    fail "the iOS build carries a manifest outside $ADAPTER_BUNDLE: [$(printf '%s' "$ELSEWHERE" | tr '\n' ' ')]"
-else
-    pass
-fi
-
-# A copy of the package to break on purpose, so a gate is watched refusing before it is trusted.
-# The consumer fixture is left out: it is no part of the package, and a local run may have left
-# its build directory in it.
-copy_package() {
-    mkdir -p "$1/Tests" && cp -R "$ROOT/Package.swift" "$ROOT/Sources" "$1/" || return 1
-    for _dir in "$ROOT"/Tests/*; do
-        [ "$_dir" = "$ROOT/Tests/Fixtures" ] || cp -R "$_dir" "$1/Tests/" || return 1
-    done
-}
-
-it "a core that imports the adapter is refused"
-BAD="$TMP/core-imports-adapter"
-copy_package "$BAD"
-printf 'import AethergramTelemetryDeck\n' > "$BAD/Sources/AethergramCore/ImportsAdapter.swift"
-OUT="$(core_gate "$BAD" "$BAD.build" 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -eq 0 ]; then
-    fail "a core importing the adapter built"
-elif ! printf '%s\n' "$OUT" | grep -q 'AethergramTelemetryDeck'; then
-    printf '%s\n' "$OUT"
-    fail "the core build failed for a reason other than the import"
-else
-    pass
-fi
-
-# No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
-# build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
-# "could not search", which must not pass.
-disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(' "$1"; [ $? -eq 1 ]; }
-
-it "an adapter that writes to disk is refused"
-printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
-if disk_gate "$TMP/AdapterWrites.swift" > /dev/null; then
-    fail "an adapter writing its request body to a file passed"
-elif disk_gate "$TMP/no-such-adapter" > /dev/null 2>&1; then
-    fail "a search that read nothing passed"
-else
-    pass
-fi
-
-it "the adapter writes nothing to disk"
-if OUT="$(disk_gate "$ROOT/Sources/AethergramTelemetryDeck")"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the adapter names a file or defaults API"
-fi
-
-it "the iOS arm, the release arm, and extension-unsafe API are each compiled"
-BAD="$TMP/unbuilt-arms"
-copy_package "$BAD"
-printf '#if os(iOS)\nlet iosArmProbe: Int = iosArmMarker\n#endif\n' > "$BAD/Sources/AethergramCore/IOSArm.swift"
-printf '#if !DEBUG\nlet releaseArmProbe: Int = releaseArmMarker\n#endif\n' > "$BAD/Sources/AethergramCore/ReleaseArm.swift"
-printf '#if os(iOS)\nimport UIKit\n@MainActor func extensionProbe() -> Any { UIApplication.shared }\n#endif\n' \
-    > "$BAD/Sources/AethergramCore/ExtensionUnsafe.swift"
-OUT="$(package_gate "$BAD" "$BAD.build" 2>&1)"; GATE_RC=$?
-# Whole-module release reports every file's error in one pass, so one build proves all three; a
-# missing marker names the arm the gate does not reach.
-MISSING=""
-for MARKER in iosArmMarker releaseArmMarker 'unavailable in application extensions'; do
-    printf '%s\n' "$OUT" | grep -q "$MARKER" || MISSING="$MISSING [$MARKER]"
-done
-if [ "$GATE_RC" -eq 0 ] || [ -n "$MISSING" ]; then
-    fail "the build gate exited $GATE_RC and never reached:$MISSING"
-else
-    pass
-fi
-
-# watchOS is declared but nothing else compiles it. The triple's version is the manifest's floor,
-# so an API newer than the floor fails here.
-WATCH_SDK="$(xcrun --sdk watchos --show-sdk-path)" || WATCH_SDK=""
-watch_gate() {
-    [ -n "$WATCH_SDK" ] || { printf 'xcrun found no watchos SDK\n'; return 1; }
-    swift build --package-path "$1" --scratch-path "$2" \
-        -c release --triple arm64_32-apple-watchos11.0 --sdk "$WATCH_SDK" -Xswiftc -application-extension \
-        --explicit-target-dependency-import-check error --target Aethergram
-}
-
-it "the package builds for watchOS release at its floor"
-if OUT="$(watch_gate "$ROOT" "$TMP/watchos" 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the package did not build for watchOS 11 release"
-fi
-
-it "the watchOS arm is compiled"
-BAD="$TMP/unbuilt-watch-arm"
-copy_package "$BAD"
-printf '#if os(watchOS)\nlet watchArmProbe: Int = watchArmMarker\n#endif\n' > "$BAD/Sources/AethergramCore/WatchArm.swift"
-OUT="$(watch_gate "$BAD" "$BAD.build" 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -eq 0 ] || ! printf '%s\n' "$OUT" | grep -q 'watchArmMarker'; then
-    fail "the watchOS gate exited $GATE_RC and never reached the watchOS arm"
-else
-    pass
-fi
-
-printf '\nconsumer fixture\n'
-
-# A package of its own that depends on this one by path and imports the umbrella alone, in a module
-# with no upcoming-feature flag: it compiles what a host writes. The build goes to a scratch path,
-# never into the tree.
-FIXTURE="$ROOT/Tests/Fixtures/ConsumerHost"
-fixture_gate() { ios_build "$1" "$2" --target ConsumerHostExtension; }
-
-it "the fixture builds for iOS release as extension-safe"
-if OUT="$(fixture_gate "$FIXTURE" "$TMP/fixture-ios" 2>&1)"; then
-    pass
-else
-    printf '%s\n' "$OUT"
-    fail "the fixture did not build for iOS release with -application-extension"
-fi
-
-it "the fixture build compiles the host's code"
-BAD="$TMP/unbuilt-fixture"
-copy_package "$BAD"
-mkdir -p "$BAD/Tests/Fixtures" && cp -R "$FIXTURE" "$BAD/Tests/Fixtures/"
-rm -rf "$BAD/Tests/Fixtures/ConsumerHost/.build"
-printf 'let hostProbe: Int = hostMarker\n' > "$BAD/Tests/Fixtures/ConsumerHost/Sources/ConsumerHostExtension/HostProbe.swift"
-OUT="$(fixture_gate "$BAD/Tests/Fixtures/ConsumerHost" "$BAD.build" 2>&1)"; GATE_RC=$?
-if [ "$GATE_RC" -eq 0 ] || ! printf '%s\n' "$OUT" | grep -q 'hostMarker'; then
-    fail "the fixture build exited $GATE_RC and never reached the host's code"
-else
-    pass
-fi
-
-# `swift test` at the root must not run the fixture's suite as its own, or compile its sources.
-root_takes_fixture() { swift package --package-path "$1" describe 2>&1 | grep -q 'Tests/Fixtures\|ConsumerHost'; }
-
-it "the root package takes no target or source from the fixture"
-BAD="$TMP/root-takes-fixture"
-copy_package "$BAD"
-mkdir -p "$BAD/Tests/Fixtures" && cp -R "$FIXTURE" "$BAD/Tests/Fixtures/"
-rm -rf "$BAD/Tests/Fixtures/ConsumerHost/.build"
-printf 'package.targets.append(.target(name: "FixtureProbe", path: "Tests/Fixtures/ConsumerHost/Sources/ConsumerHostExtension"))\n' \
-    >> "$BAD/Package.swift"
-if ! root_takes_fixture "$BAD"; then
-    fail "a manifest with a target inside the fixture was not caught"
-elif root_takes_fixture "$ROOT"; then
-    swift package --package-path "$ROOT" describe | grep 'Tests/Fixtures\|ConsumerHost'
-    fail "the root package describes something under Tests/Fixtures"
-else
-    pass
-fi
-
 printf '\nrelease heading gate\n'
 
 # CI runs the check on a tag push only, so every refusal it can make is proved here, on each run.
@@ -856,16 +509,172 @@ else
     fail "Scripts/check-version-stamp.sh refused the working tree"
 fi
 
-printf '\napi-break gate\n'
-wait "$API_PID"
-cat "$TMP/api-checks.log"
-it "the api-break gate ran to its end"
-if read -r API_PASS API_FAIL 2>/dev/null < "$TMP/api-counts"; then
-    PASS=$((PASS + API_PASS))
-    FAIL=$((FAIL + API_FAIL))
+printf '\nadapter storage\n'
+
+# No erase reaches a file an adapter wrote, so docs/SECURITY.md calls any such write a bug. An early
+# build of this one kept a debug copy of every request. grep's 1 is "searched and found none"; 2 is
+# "could not search", which must not pass.
+disk_gate() { grep -rnE 'FileManager|FileHandle|OutputStream|UserDefaults|\.write\(' "$1"; [ $? -eq 1 ]; }
+
+it "an adapter that writes to disk is refused"
+printf 'func keep(_ body: Data) { try? body.write(to: debugURL) }\n' > "$TMP/AdapterWrites.swift"
+if disk_gate "$TMP/AdapterWrites.swift" > /dev/null; then
+    fail "an adapter writing its request body to a file passed"
+elif disk_gate "$TMP/no-such-adapter" > /dev/null 2>&1; then
+    fail "a search that read nothing passed"
+else
+    pass
+fi
+
+it "the adapter writes nothing to disk"
+if OUT="$(disk_gate "$ROOT/Sources/AethergramTelemetryDeck")"; then
     pass
 else
-    fail "it stopped before it counted its results"
+    printf '%s\n' "$OUT"
+    fail "the adapter names a file or defaults API"
+fi
+
+printf '\nprivacy manifest\n'
+
+# Apple's "collect" is transmitting off the device: the adapter transmits and the core never does, so
+# the declaration ships in the adapter's bundle alone. `plutil` comes with the Swift toolchain on
+# Linux and with macOS.
+MANIFEST="Sources/AethergramTelemetryDeck/PrivacyInfo.xcprivacy"
+
+# `raw` prints a bool as true or false, an array as its count, and a dictionary as its keys sorted,
+# one a line; `-expect` refuses a value of another type, so a string "false" is not a bool.
+plist_raw() { plutil -extract "$2" raw -expect "$3" -o - "$1" 2>/dev/null; }
+
+# Every reason a manifest is not the adapter's declaration, one a line; nothing when it is. The
+# declaration is TelemetryDeck's SDK's at 2.14.1, which sends the same hashed identifier. That SDK's
+# UserDefaults reason covers its own reads; this package calls no required-reason API.
+manifest_refusals() {
+    _m="$1"
+    [ -f "$_m" ] || { printf 'no file\n'; return; }
+    plutil -lint "$_m" >/dev/null 2>&1 || { printf 'not a valid property list\n'; return; }
+    # A key path cannot name the root, so its keys are read from a copy nested one level down.
+    _root="$TMP/manifest-root.plist"
+    rm -f "$_root"
+    _keys="$(plutil -create xml1 "$_root" \
+        && plutil -insert m -json "$(plutil -convert json -o - "$_m")" "$_root" \
+        && plist_raw "$_root" m dictionary)"
+    [ "$_keys" = "$(printf '%s\n' NSPrivacyAccessedAPITypes NSPrivacyCollectedDataTypes \
+        NSPrivacyTracking NSPrivacyTrackingDomains)" ] \
+        || printf 'the top-level keys are [%s]\n' "$(printf '%s' "$_keys" | tr '\n' ' ')"
+    [ "$(plist_raw "$_m" NSPrivacyTracking bool)" = false ] || printf 'NSPrivacyTracking is not false\n'
+    [ "$(plist_raw "$_m" NSPrivacyTrackingDomains array)" = 0 ] \
+        || printf 'NSPrivacyTrackingDomains is not an empty array\n'
+    [ "$(plist_raw "$_m" NSPrivacyAccessedAPITypes array)" = 0 ] \
+        || printf 'NSPrivacyAccessedAPITypes is not an empty array\n'
+    _count="$(plist_raw "$_m" NSPrivacyCollectedDataTypes array)"
+    [ "$_count" = 2 ] \
+        || printf 'NSPrivacyCollectedDataTypes holds %s types rather than 2\n' "${_count:-no array of}"
+    _i=0
+    _types=""
+    while [ "$_i" -lt "${_count:-0}" ]; do
+        _e="NSPrivacyCollectedDataTypes.$_i"
+        _t="$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataType" string)"
+        [ -n "$_t" ] || _t="entry $_i"
+        [ "$(plist_raw "$_m" "$_e" dictionary)" = "$(printf '%s\n' NSPrivacyCollectedDataType \
+            NSPrivacyCollectedDataTypeLinked NSPrivacyCollectedDataTypePurposes \
+            NSPrivacyCollectedDataTypeTracking)" ] \
+            || printf '%s: the keys are not exactly the four a collected type declares\n' "$_t"
+        [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypeLinked" bool)" = false ] \
+            || printf '%s: NSPrivacyCollectedDataTypeLinked is not false\n' "$_t"
+        [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypeTracking" bool)" = false ] \
+            || printf '%s: NSPrivacyCollectedDataTypeTracking is not false\n' "$_t"
+        { [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypePurposes" array)" = 1 ] \
+            && [ "$(plist_raw "$_m" "$_e.NSPrivacyCollectedDataTypePurposes.0" string)" \
+                = NSPrivacyCollectedDataTypePurposeAnalytics ]; } \
+            || printf '%s: NSPrivacyCollectedDataTypePurposes is not analytics alone\n' "$_t"
+        _types="$_types$_t
+"
+        _i=$((_i + 1))
+    done
+    [ "$(printf '%s' "$_types" | LC_ALL=C sort)" = "$(printf '%s\n' NSPrivacyCollectedDataTypeDeviceID \
+        NSPrivacyCollectedDataTypeProductInteraction)" ] \
+        || printf 'the types are [%s] rather than Device ID and Product Interaction once each\n' \
+            "$(printf '%s' "$_types" | paste -s -d ' ' -)"
+}
+
+it "a malformed privacy manifest is refused"
+printf '<?xml version="1.0"?>\n<plist version="1.0"><dict><key>NSPrivacyTracking</key></dict>\n' > "$TMP/bad.xcprivacy"
+if plutil -lint "$TMP/bad.xcprivacy" >/dev/null 2>&1; then
+    fail "plutil accepted a manifest with no closing plist element and a key with no value"
+else
+    pass
+fi
+
+it "a manifest declaring a linked type, or a type beyond the two, is refused"
+# Copies of the committed manifest, each broken one way, so each refusal is read for its own reason.
+if [ -n "$(manifest_refusals "$ROOT/$MANIFEST")" ]; then
+    fail "$MANIFEST is itself refused, so refusing a copy of it proves nothing"
+else
+    cp "$ROOT/$MANIFEST" "$TMP/linked.xcprivacy"
+    plutil -replace NSPrivacyCollectedDataTypes.0.NSPrivacyCollectedDataTypeLinked -bool YES "$TMP/linked.xcprivacy"
+    cp "$ROOT/$MANIFEST" "$TMP/extra.xcprivacy"
+    plutil -insert NSPrivacyCollectedDataTypes -json '{"NSPrivacyCollectedDataType":
+        "NSPrivacyCollectedDataTypePurchaseHistory", "NSPrivacyCollectedDataTypeLinked": false,
+        "NSPrivacyCollectedDataTypeTracking": false,
+        "NSPrivacyCollectedDataTypePurposes": ["NSPrivacyCollectedDataTypePurposeAnalytics"]}' \
+        -append "$TMP/extra.xcprivacy"
+    LINKED="$(manifest_refusals "$TMP/linked.xcprivacy")"
+    EXTRA="$(manifest_refusals "$TMP/extra.xcprivacy")"
+    if ! printf '%s\n' "$LINKED" | grep -q 'NSPrivacyCollectedDataTypeLinked is not false'; then
+        fail "a type marked linked was not refused as linked: [${LINKED:-accepted}]"
+    elif ! printf '%s\n' "$EXTRA" | grep -q 'holds 3 types rather than 2'; then
+        fail "a third type was not refused as one beyond the two: [${EXTRA:-accepted}]"
+    else
+        pass
+    fi
+fi
+
+it "the privacy manifest declares no linked, tracking, or extra type, and no tracking or required-reason API"
+REFUSALS="$(manifest_refusals "$ROOT/$MANIFEST")"
+if [ -n "$REFUSALS" ]; then
+    fail "$MANIFEST is not the declaration the adapter makes:
+$(printf '%s\n' "$REFUSALS" | sed 's/^/           /')"
+else
+    pass
+fi
+
+printf '\nroot package\n'
+
+# What the manifest reads: Linux has no CryptoKit, so there it brings swift-crypto.
+if [ "$(uname -s)" = Linux ]; then
+    AETHERGRAM_LINUX_TESTS=1
+    export AETHERGRAM_LINUX_TESTS
+fi
+
+FIXTURE="$ROOT/Tests/Fixtures/ConsumerHost"
+
+# A copy of the package to break on purpose, so a gate is watched refusing before it is trusted.
+# The consumer fixture is left out: it is no part of the package, and a local run may have left
+# its build directory in it.
+copy_package() {
+    mkdir -p "$1/Tests" && cp -R "$ROOT/Package.swift" "$ROOT/Sources" "$1/" || return 1
+    for _dir in "$ROOT"/Tests/*; do
+        [ "$_dir" = "$ROOT/Tests/Fixtures" ] || cp -R "$_dir" "$1/Tests/" || return 1
+    done
+}
+
+# `swift test` at the root must not run the fixture's suite as its own, or compile its sources.
+root_takes_fixture() { swift package --package-path "$1" describe 2>&1 | grep -q 'Tests/Fixtures\|ConsumerHost'; }
+
+it "the root package takes no target or source from the fixture"
+BAD="$TMP/root-takes-fixture"
+copy_package "$BAD"
+mkdir -p "$BAD/Tests/Fixtures" && cp -R "$FIXTURE" "$BAD/Tests/Fixtures/"
+rm -rf "$BAD/Tests/Fixtures/ConsumerHost/.build"
+printf 'package.targets.append(.target(name: "FixtureProbe", path: "Tests/Fixtures/ConsumerHost/Sources/ConsumerHostExtension"))\n' \
+    >> "$BAD/Package.swift"
+if ! root_takes_fixture "$BAD"; then
+    fail "a manifest with a target inside the fixture was not caught"
+elif root_takes_fixture "$ROOT"; then
+    swift package --package-path "$ROOT" describe | grep 'Tests/Fixtures\|ConsumerHost'
+    fail "the root package describes something under Tests/Fixtures"
+else
+    pass
 fi
 
 printf '\nswift test\n'
@@ -877,6 +686,8 @@ tests_run() { printf '%s\n' "$1" | sed -n 's/.*Test run with \([0-9][0-9]*\) tes
 # A floor rather than an exact count: suites grow in parallel lanes, and a floor only fails when
 # tests go missing. Raise it when the suite grows; lower it only with the tests it lost named.
 ROOT_TESTS_FLOOR=200
+# The two tests over a background URLSession are not compiled on Linux, which has none.
+[ "$(uname -s)" = Linux ] && ROOT_TESTS_FLOOR=198
 root_ran_enough() { [ "$1" -eq 0 ] && [ "$(tests_run "$2")" -ge "$ROOT_TESTS_FLOOR" ] 2>/dev/null; }
 
 summary() { printf 'Test run with %s in 7 suites passed after 0.160 seconds.' "$1"; }
@@ -926,5 +737,237 @@ else
     pass
 fi
 
-printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
-[ "$FAIL" -eq 0 ]
+if [ -n "$PORTABLE" ]; then
+    printf '\nnot run here, they need Xcode\n'
+    printf '  --    %s\n' 'iOS builds' 'privacy manifest in the iOS bundle' 'watchOS build' 'consumer fixture' 'API break'
+    finish
+fi
+
+# Everything from here on needs Xcode.
+
+# The api-break gate builds six versions of the package in a scratch directory of its own and shares
+# nothing with the gates below, so it runs beside them: it is half the time the checks take. Its
+# lines and its counts are read back at the end. The suite is over by then, because its timed tests
+# want the machine quiet.
+#
+# Proved on the package's own history before it is trusted: 0.3.0 removed `SignalBatch.sessionID`
+# and changed `Signal.init`, and 0.3.2 moved nothing. One scratch directory, so each tag builds once.
+API="$TMP/api"
+api_gate() { "$ROOT/Scripts/check-api-breaks.sh" --scratch "$API" "$@"; }
+api_checks() {
+    it "the break 0.3.0 made is refused when declared a patch"
+    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.2.2 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 1 ]; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC rather than 1 on a break declared a patch"
+    elif ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed' \
+        || ! printf '%s\n' "$OUT" | grep -q 'Signal.init(name:parameters:floatValue:recordedAt:) has been removed'; then
+        printf '%s\n' "$OUT"
+        fail "the gate refused without naming the removed property and initializer"
+    else
+        pass
+    fi
+
+    it "the same break passes, and is still listed, when declared a 0.x minor"
+    OUT="$(api_gate --base v0.2.1 --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q 'SignalBatch.sessionID has been removed'; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or did not list the break a minor may make"
+    else
+        pass
+    fi
+
+    it "a commit tagged for its release is compared with the release before it"
+    OUT="$(api_gate --head v0.3.0 --release 0.3.0 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || ! printf '%s\n' "$OUT" | grep -q '^api: v0.2.1 -> '; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or did not compare the tagged v0.3.0 with v0.2.1"
+    else
+        pass
+    fi
+
+    it "a patch that moved nothing reports no break"
+    OUT="$(api_gate --base v0.3.1 --head v0.3.2 --release 0.3.2 2>&1)"; GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ] || [ "$(printf '%s\n' "$OUT" | grep -c ': no breaks$')" -ne 2 ]; then
+        printf '%s\n' "$OUT"
+        fail "the gate exited $GATE_RC or found a break between 0.3.1 and 0.3.2"
+    else
+        pass
+    fi
+
+    it "the working tree breaks nothing its CHANGELOG entry does not allow"
+    if OUT="$(api_gate 2>&1)"; then
+        printf '%s\n' "$OUT" | sed 's/^/        /'
+        pass
+    else
+        printf '%s\n' "$OUT"
+        fail "Scripts/check-api-breaks.sh refused the working tree against the last release"
+    fi
+}
+(
+    PASS=0
+    FAIL=0
+    api_checks
+    printf '%s %s\n' "$PASS" "$FAIL" > "$TMP/api-counts"
+) > "$TMP/api-checks.log" 2>&1 &
+API_PID=$!
+
+printf '\nbuild gates\n'
+
+# `swift test` compiles the host in debug, so the iOS arms, the release arm of `#if DEBUG`, and
+# extension safety are proved here instead: an iOS release build with -application-extension, which
+# a host's widget or share extension links under. Warnings stay non-fatal until the known iOS 18
+# deprecation in EnvironmentSnapshot.swift is gone; -warnings-as-errors waits on that.
+IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)" || IOS_SDK=""
+ios_build() {
+    _pkg="$1"; _scratch="$2"; shift 2
+    [ -n "$IOS_SDK" ] || { printf 'xcrun found no iphoneos SDK\n'; return 1; }
+    swift build --package-path "$_pkg" --scratch-path "$_scratch" \
+        -c release --triple arm64-apple-ios18.0 --sdk "$IOS_SDK" -Xswiftc -application-extension \
+        --explicit-target-dependency-import-check error "$@"
+}
+# The core alone, into a scratch path that has never held the adapter's module, so the build proves
+# the core compiles with no adapter in reach rather than finding one left over from a full build.
+core_gate() { ios_build "$1" "$2" --target AethergramCore; }
+package_gate() { ios_build "$1" "$2" --target Aethergram; }
+
+it "the core builds for iOS release with no adapter in reach"
+if OUT="$(core_gate "$ROOT" "$TMP/ios" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the core did not build alone for iOS release"
+fi
+
+it "the package builds for iOS release as extension-safe"
+if OUT="$(package_gate "$ROOT" "$TMP/ios" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the package did not build for iOS release with -application-extension"
+fi
+
+# Apple reads an SDK's manifest out of the bundle it ships in, so it is checked where the build put
+# it rather than only where it is committed.
+ADAPTER_BUNDLE="Aethergram_AethergramTelemetryDeck.bundle"
+
+it "the privacy manifest ships in the adapter's iOS bundle, and no other bundle carries one"
+SOURCED="$(cd "$ROOT" && find Sources -name '*.xcprivacy')"
+BUNDLED="$(find "$TMP/ios" -path "*/$ADAPTER_BUNDLE/PrivacyInfo.xcprivacy" 2>/dev/null | head -n 1)"
+ELSEWHERE="$(find "$TMP/ios" -name '*.xcprivacy' ! -path "*/$ADAPTER_BUNDLE/*" 2>/dev/null)"
+if [ "$SOURCED" != "$MANIFEST" ]; then
+    fail "Sources holds [$(printf '%s' "$SOURCED" | tr '\n' ' ')] rather than $MANIFEST alone"
+elif [ -z "$BUNDLED" ]; then
+    fail "the iOS build produced no $ADAPTER_BUNDLE carrying PrivacyInfo.xcprivacy"
+elif ! cmp -s "$ROOT/$MANIFEST" "$BUNDLED"; then
+    fail "the bundled manifest differs from $MANIFEST"
+elif [ -n "$ELSEWHERE" ]; then
+    fail "the iOS build carries a manifest outside $ADAPTER_BUNDLE: [$(printf '%s' "$ELSEWHERE" | tr '\n' ' ')]"
+else
+    pass
+fi
+
+it "a core that imports the adapter is refused"
+BAD="$TMP/core-imports-adapter"
+copy_package "$BAD"
+printf 'import AethergramTelemetryDeck\n' > "$BAD/Sources/AethergramCore/ImportsAdapter.swift"
+OUT="$(core_gate "$BAD" "$BAD.build" 2>&1)"; GATE_RC=$?
+if [ "$GATE_RC" -eq 0 ]; then
+    fail "a core importing the adapter built"
+elif ! printf '%s\n' "$OUT" | grep -q 'AethergramTelemetryDeck'; then
+    printf '%s\n' "$OUT"
+    fail "the core build failed for a reason other than the import"
+else
+    pass
+fi
+
+it "the iOS arm, the release arm, and extension-unsafe API are each compiled"
+BAD="$TMP/unbuilt-arms"
+copy_package "$BAD"
+printf '#if os(iOS)\nlet iosArmProbe: Int = iosArmMarker\n#endif\n' > "$BAD/Sources/AethergramCore/IOSArm.swift"
+printf '#if !DEBUG\nlet releaseArmProbe: Int = releaseArmMarker\n#endif\n' > "$BAD/Sources/AethergramCore/ReleaseArm.swift"
+printf '#if os(iOS)\nimport UIKit\n@MainActor func extensionProbe() -> Any { UIApplication.shared }\n#endif\n' \
+    > "$BAD/Sources/AethergramCore/ExtensionUnsafe.swift"
+OUT="$(package_gate "$BAD" "$BAD.build" 2>&1)"; GATE_RC=$?
+# Whole-module release reports every file's error in one pass, so one build proves all three; a
+# missing marker names the arm the gate does not reach.
+MISSING=""
+for MARKER in iosArmMarker releaseArmMarker 'unavailable in application extensions'; do
+    printf '%s\n' "$OUT" | grep -q "$MARKER" || MISSING="$MISSING [$MARKER]"
+done
+if [ "$GATE_RC" -eq 0 ] || [ -n "$MISSING" ]; then
+    fail "the build gate exited $GATE_RC and never reached:$MISSING"
+else
+    pass
+fi
+
+# watchOS is declared but nothing else compiles it. The triple's version is the manifest's floor,
+# so an API newer than the floor fails here.
+WATCH_SDK="$(xcrun --sdk watchos --show-sdk-path)" || WATCH_SDK=""
+watch_gate() {
+    [ -n "$WATCH_SDK" ] || { printf 'xcrun found no watchos SDK\n'; return 1; }
+    swift build --package-path "$1" --scratch-path "$2" \
+        -c release --triple arm64_32-apple-watchos11.0 --sdk "$WATCH_SDK" -Xswiftc -application-extension \
+        --explicit-target-dependency-import-check error --target Aethergram
+}
+
+it "the package builds for watchOS release at its floor"
+if OUT="$(watch_gate "$ROOT" "$TMP/watchos" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the package did not build for watchOS 11 release"
+fi
+
+it "the watchOS arm is compiled"
+BAD="$TMP/unbuilt-watch-arm"
+copy_package "$BAD"
+printf '#if os(watchOS)\nlet watchArmProbe: Int = watchArmMarker\n#endif\n' > "$BAD/Sources/AethergramCore/WatchArm.swift"
+OUT="$(watch_gate "$BAD" "$BAD.build" 2>&1)"; GATE_RC=$?
+if [ "$GATE_RC" -eq 0 ] || ! printf '%s\n' "$OUT" | grep -q 'watchArmMarker'; then
+    fail "the watchOS gate exited $GATE_RC and never reached the watchOS arm"
+else
+    pass
+fi
+
+printf '\nconsumer fixture\n'
+
+# A package of its own that depends on this one by path and imports the umbrella alone, in a module
+# with no upcoming-feature flag: it compiles what a host writes. The build goes to a scratch path,
+# never into the tree.
+fixture_gate() { ios_build "$1" "$2" --target ConsumerHostExtension; }
+
+it "the fixture builds for iOS release as extension-safe"
+if OUT="$(fixture_gate "$FIXTURE" "$TMP/fixture-ios" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "the fixture did not build for iOS release with -application-extension"
+fi
+
+it "the fixture build compiles the host's code"
+BAD="$TMP/unbuilt-fixture"
+copy_package "$BAD"
+mkdir -p "$BAD/Tests/Fixtures" && cp -R "$FIXTURE" "$BAD/Tests/Fixtures/"
+rm -rf "$BAD/Tests/Fixtures/ConsumerHost/.build"
+printf 'let hostProbe: Int = hostMarker\n' > "$BAD/Tests/Fixtures/ConsumerHost/Sources/ConsumerHostExtension/HostProbe.swift"
+OUT="$(fixture_gate "$BAD/Tests/Fixtures/ConsumerHost" "$BAD.build" 2>&1)"; GATE_RC=$?
+if [ "$GATE_RC" -eq 0 ] || ! printf '%s\n' "$OUT" | grep -q 'hostMarker'; then
+    fail "the fixture build exited $GATE_RC and never reached the host's code"
+else
+    pass
+fi
+
+printf '\napi-break gate\n'
+wait "$API_PID"
+cat "$TMP/api-checks.log"
+it "the api-break gate ran to its end"
+if read -r API_PASS API_FAIL 2>/dev/null < "$TMP/api-counts"; then
+    PASS=$((PASS + API_PASS))
+    FAIL=$((FAIL + API_FAIL))
+    pass
+else
+    fail "it stopped before it counted its results"
+fi
+
+finish

@@ -13,7 +13,7 @@ Rules for working in this repo. `docs/CONTRIBUTING.md` holds the hook setup, the
 7. Take every host decision through a protocol the host conforms, never a constant in the package, since a package cannot know which container an app may write to or how it mints an identifier.
 8. Leave signal names to the host, because names are its domain vocabulary and this package is not its dictionary.
 9. Publish the umbrella and nothing else, so a host imports one module and the boundary between core and adapter stays one-directional.
-10. Take no third-party dependency, ever. A transport that pulls in a package to talk HTTP has replaced one SDK with another.
+10. Take no third-party dependency, ever. A transport that pulls in a package to talk HTTP has replaced one SDK with another. Apple's swift-crypto, which only the tests on Linux resolve, is the one exception.
 11. Talk to a vendor over `URLSession` against its documented API, and treat an undocumented field as one that will change without telling you.
 12. State a comment's constraint rather than its restatement of the next line, and keep it short.
 

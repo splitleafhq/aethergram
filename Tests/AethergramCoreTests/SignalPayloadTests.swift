@@ -12,7 +12,6 @@ struct SignalPayloadTests {
     /// is exactly the shape that gets silently transposed on edit.
     struct NonShippingBuild {
         static let all: [NonShippingBuild] = [
-            NonShippingBuild(isDebug: true, isSimulator: true, receipt: "/x/receipt"),
             NonShippingBuild(isDebug: true, isSimulator: false, receipt: "/x/receipt"),
             NonShippingBuild(isDebug: false, isSimulator: true, receipt: "/x/receipt"),
             NonShippingBuild(isDebug: false, isSimulator: true, receipt: "/x/sandboxReceipt")

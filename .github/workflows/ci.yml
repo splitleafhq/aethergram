@@ -1,78 +1,45 @@
 name: CI
 
-# The suite is the merge gate. Offline, so nothing green depends on a
-# vendor being reachable: the adapter's tests assert the request a batch produces, they do not send
-# it. Scripts/run-checks.sh is the whole gate, so a local run and this job prove the same things.
+# The merge gate, on Linux: GitHub often has no Mac free, and fails the run after 15 minutes without
+# one. The checks that need Xcode run in Scripts/check before each push, and in release-check.yml on a
+# release tag. The suite reaches no vendor: the adapter's tests assert the request a batch produces,
+# they do not send it.
 
 on:
   pull_request:
   push:
     branches: [main]
-    # A release tag runs the suite on the tagged commit, and first checks that the CHANGELOG's
-    # top heading names that release.
-    tags: ['v*']
 
 permissions:
   contents: read
 
-# A new push to a pull request supersedes the run before it, so that run is cancelled. Every other
-# run gets a group of its own: GitHub replaces a pending run in a shared group even without
-# cancel-in-progress, and no run on main is one to lose.
+# Only a pull request's older run is cancelled. On main the newest waiting commit contains the others.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
-    # Pinned, not `macos-latest`: the label moves to a new image on GitHub's schedule, and a
-    # toolchain change arriving that way is a red build nobody asked for.
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     # A wedged suite hangs rather than fails, so cap the job: the default is six hours of nothing.
-    # The api-break gate builds every release tag it compares and the working tree on top of the
-    # iOS, watchOS, and test builds, so the cap leaves room for all of them cold on three cores.
-    timeout-minutes: 30
-    strategy:
-      # One leg, deliberately. The matrix is here for the name it composes -- `test (macos)` -- so
-      # the context a required status check names is platform-qualified before a second leg exists
-      # and adding one cannot rename it. Linux is not that leg: the core imports `os` and the
-      # adapter imports CryptoKit, so there is nothing to run there.
-      matrix:
-        os: [macos]
-    env:
-      # Pinned rather than whatever `xcode-select` points at, for the same reason. Swift tools 6.3
-      # is the manifest's floor, so the Xcode that provides it is part of what CI proves.
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    timeout-minutes: 15
+    # The Swift that .swift-version names. By digest, because a tag can move to a toolchain nobody
+    # asked for. Dependabot reads no image in a workflow, so move it by hand with .swift-version.
+    container: swift:6.3@sha256:d537278870c89bf370127584b7953f11885b9255b64970e681f7473a7cebfbc6
     steps:
-      # Full history: the api-break gate builds the release tags it compares, and several gates
-      # are proved on files as those releases had them. A shallow (depth-1) checkout holds neither.
-      # A tag can be moved to other code after review; a commit SHA cannot.
+      # Full history: several gates are proved on files as the release tags had them. A tag can be
+      # moved to other code after review; a commit SHA cannot.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      # A pin that silently falls back to the image default is a pin that proves nothing, so fail
-      # here and print what the image actually has rather than compiling against a surprise.
-      - name: verify the toolchain
-        run: |
-          if [ ! -d "$DEVELOPER_DIR" ]; then
-            echo "pinned Xcode not on this image; available:"
-            ls -d /Applications/Xcode*.app
-            exit 1
-          fi
-          swift --version
-          # A floor and a ceiling on purpose: 6.3 is the manifest's minimum, and a new major
-          # arriving through a changed image should be a deliberate bump, not a silent one.
-          swift --version 2>&1 | grep -qE 'Swift version 6\.([3-9]|[1-9][0-9])' || {
-            echo "the pinned Xcode does not provide Swift 6.3 or newer"
-            exit 1
-          }
+      # The container runs as root and the checkout is another user's, which git refuses to read.
+      - name: trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: release heading
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: Scripts/check-release-heading.sh "$GITHUB_REF_NAME"
-
-      - name: suite
-        run: Scripts/run-checks.sh
+      - name: check
+        run: Scripts/check --portable
 
   # Squash-merges a Dependabot PR once the jobs above pass, if the update is a
   # patch or minor. The steps live in splitleafhq/.github. Majors and anything

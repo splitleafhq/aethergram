@@ -2,8 +2,9 @@
 
 ## Toolchain
 
-Xcode 26.6, which provides Swift 6.3. `.swift-version` pins 6.3, the manifest's tools version is
-6.3, and CI runs against `Xcode_26.6.app` and fails if that Xcode reports a Swift older than 6.3.
+Xcode 26.6, which provides Swift 6.3. `.swift-version` pins 6.3 and the manifest's tools version is
+6.3. CI runs in the `swift:6.3` image on Linux and, on a release tag, against `Xcode_26.6.app`, where
+it fails if that Xcode reports a Swift older than 6.3.
 
 ## Setup
 
@@ -17,12 +18,13 @@ git config core.hooksPath .githooks
 The hooks run `Scripts/scan-for-leaks.sh`, over the staged tree before the commit and over the
 message as it is written. It touches no network and takes milliseconds.
 
-Run `Scripts/check` before a push; a machine without a shared pre-push hook runs it by hand. That runs `Scripts/check-release-heading.sh` for each `v*` tag at HEAD (a tag being pushed is at HEAD), as CI does on a tag push, then `Scripts/run-checks.sh`, so a push cannot fail CI's suite.
-It takes about a minute.
+Run `Scripts/check` before a push; a machine without a shared pre-push hook runs it by hand. It
+needs a Mac with Xcode. It runs `Scripts/check-release-heading.sh` for each `v*` tag at HEAD (a tag
+being pushed is at HEAD), then `Scripts/run-checks.sh`. It takes about a minute.
 
-CI needs a Mac from GitHub, which sometimes has none and fails the run with "The job was not acquired by
-Runner". No test ran, so there is nothing to fix: `.github/workflows/retry-mac.yml` tries again every few
-hours, up to six attempts, for a week, while the commit is still the head of its branch or tag.
+CI runs `Scripts/check --portable` on Linux, for pull requests and pushes to `main`: the checks that
+need no Apple tool. The rest run on your Mac before the push, and on GitHub's Mac when a release tag
+is pushed. Linux is not a supported platform; it only runs these checks.
 
 ## The rule that matters
 
@@ -50,26 +52,36 @@ Scripts/run-checks.sh
 are not Swift, which is where a Swift package puts them.
 
 It runs offline, and needs a full clone with the release tags: the api-break gate builds the tags.
-Deepen a shallow clone with `git fetch --unshallow --tags` first. The gates, in order:
+Deepen a shallow clone with `git fetch --unshallow --tags` first. On Linux it also fetches swift-crypto,
+which stands in for CryptoKit there. The gates, in order. These need no Apple tool:
 
 | Gate | What it holds |
 |---|---|
 | Leak scan | No tracked file's name or staged content identifies a consumer, a person, or a machine. File contents in earlier commits are not scanned |
-| iOS builds | The package for iOS in release as extension-safe (`-application-extension`), and the core alone with no adapter in reach |
-| Privacy manifest | `PrivacyInfo.xcprivacy` declares Product Interaction and Device ID, neither linked nor used for tracking, for analytics alone, and no tracking, tracking domain, or required-reason API. The iOS build ships it unchanged in the adapter's bundle, and no other bundle carries one |
-| Adapter storage | The adapter's source names none of the common file and defaults APIs, because no erase reaches what it would write. It is a search for the names, so review still has to catch another way |
-| watchOS build | The package builds for watchOS in release at its declared floor, watchOS 11 |
-| Consumer fixture | `Tests/Fixtures/ConsumerHost`, a package that imports the umbrella alone with no upcoming-feature flag, builds for iOS as extension-safe, and the root package takes nothing from it |
+| Commit message | The scan the commit-msg hook runs refuses each shape a message must not carry, and passes an ordinary one |
 | Release heading | `Scripts/check-release-heading.sh` refuses a heading that names another release, has no date, or uses a hyphen for the dash |
 | Version stamp | `Scripts/check-version-stamp.sh` refuses a tree whose `Aethergram.version`, the `sdk.version` every signal carries, is not the version in `CHANGELOG.md`'s top heading. The release heading gate holds that heading to the tag, so the three agree on a release |
-| API break | The working tree's public API, diffed against the last release tag before HEAD, breaks nothing the release in `CHANGELOG.md`'s top heading may break: nothing in a patch or a minor, anything in a major. It runs beside the builds, because it takes as long as they do |
+| Adapter storage | The adapter's source names none of the common file and defaults APIs, because no erase reaches what it would write. It is a search for the names, so review still has to catch another way |
+| Privacy manifest | `PrivacyInfo.xcprivacy` declares Product Interaction and Device ID, neither linked nor used for tracking, for analytics alone, and no tracking, tracking domain, or required-reason API. |
+| Root package | The package takes no target or source from the consumer fixture |
 | Suite | `swift test` passes and runs at least `ROOT_TESTS_FLOOR` tests |
+
+These need Xcode, and `--portable` stops before them:
+
+| Gate | What it holds |
+|---|---|
+| iOS builds | The package for iOS in release as extension-safe (`-application-extension`), and the core alone with no adapter in reach |
+| Bundled manifest | The iOS build ships `PrivacyInfo.xcprivacy` unchanged in the adapter's bundle, and no other bundle carries one |
+| watchOS build | The package builds for watchOS in release at its declared floor, watchOS 11 |
+| Consumer fixture | `Tests/Fixtures/ConsumerHost`, a package that imports the umbrella alone with no upcoming-feature flag, builds for iOS as extension-safe |
+| API break | The working tree's public API, diffed against the last release tag before HEAD, breaks nothing the release in `CHANGELOG.md`'s top heading may break: nothing in a patch or a minor, anything in a major. It runs beside the builds, because it takes as long as they do |
 
 Each gate is first watched refusing known-bad input — a copy of the package broken on purpose, a
 malformed manifest, a manifest declaring a linked or an extra type, a break and a stamp from the
 package's own history — so a gate that never fires cannot pass as one that passes.
 `ROOT_TESTS_FLOOR` in `run-checks.sh` catches tests that go missing; raise it in the change that
-adds tests, and lower it only with the tests it lost named.
+adds tests, and lower it only with the tests it lost named. Linux has a floor of its own, two lower: its
+Foundation has no background `URLSession`, so the two tests over one are not compiled there.
 
 ## Every change starts as an issue
 
@@ -142,7 +154,8 @@ failure, not the reporter.
 - Every host-specific decision — where the queue is written, where the consent answer is stored,
   how the identifier is minted, which logging subsystem to use — arrives through a protocol or a
   closure the host supplies.
-- No third-party dependency. `Package.swift` declares no package dependency and is not getting one.
+- No third-party dependency for a host, on any machine that resolves one. `Package.swift` adds Apple's
+  swift-crypto only when `Scripts/run-checks.sh` asks for it, to run the tests on Linux.
 
 ## Releasing
 
@@ -164,7 +177,10 @@ failure, not the reporter.
 8. Run `Scripts/check-version-stamp.sh` and `Scripts/check-release-heading.sh vX.Y.Z`. CI runs
    both on the tag push, which is too late for a tag that cannot be moved. Then tag `vX.Y.Z` with
    an annotation summarizing the release, and push the tag.
-9. Publish a GitHub release from the tag, naming the issues it closes.
+9. Wait for the tag's `Release check` run, which runs every check on GitHub's Mac. When it fails with
+   "The job was not acquired by Runner", GitHub had no Mac free and no test ran: rerun it later with
+   `gh run rerun <run id> --failed`. Nothing reruns it for you.
+10. Publish a GitHub release from the tag, naming the issues it closes.
 
 What a version number promises is in [STABILITY.md](STABILITY.md).
 

@@ -1,6 +1,9 @@
 import AethergramCore
 @testable import AethergramTelemetryDeck
 import Foundation
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
 import Testing
 
 /// Shared construction for the wire-contract suites.
