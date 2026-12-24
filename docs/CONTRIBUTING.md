@@ -108,7 +108,7 @@ name, a bundle identifier, or an issue number into a public commit. Prose is the
 
 `Scripts/scan-for-leaks.sh` runs in the checks, in the pre-commit hook over the staged tree, and in
 the commit-msg hook over the message being written. It refuses absolute home paths, email
-addresses, cross-repo issue references, bare issue numbers of three or more digits, private record
+addresses, cross-repo issue references, bare issue numbers from 200 on, private record
 ids, and, in a message, agent-session trailers in any capitalization. A `Co-authored-by` trailer
 in the form GitHub credits, `Name <address>`, passes: the address pattern skips its address,
 and every other pattern still reads the whole line. Any other co-author line is refused, as is

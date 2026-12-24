@@ -44,9 +44,12 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/aethergram-checks.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # Each shape the file scan refuses is assembled at run time, from a printf argument or `$FOREIGN`,
-# so no line of this file carries one and the scan exempts none of it. `$FOREIGN` has the fewest
-# digits the scan reads as a foreign issue number, so a scan that raises that floor fails here.
-FOREIGN=100
+# so no line of this file carries one and the scan exempts none of it. `$FOREIGN` is the lowest
+# number the scan reads as a foreign issue number and `$OWN` the highest it lets pass, so a scan that
+# moves that floor fails here.
+FOREIGN=200
+OWN=199
+NEAR=7
 
 it "a leak staged then reverted in the working tree is still refused"
 CLONE="$TMP/clone"
@@ -120,7 +123,7 @@ fi
 
 # One row a shape the file scan refuses: what is staged, and the label its refusal must name,
 # since a line can match more than one pattern and only its own proves that one is there. The
-# message tier holds its own copy of each pattern, so its rows prove nothing about these. Rows are
+# message tier reads one expression of its own, so its rows prove nothing about these. Rows are
 # read on fd 3 so nothing in the loop can consume them from stdin.
 AT=@
 WHO=somebody
@@ -146,7 +149,9 @@ done 3<<EOF
 a Linux home path|absolute home path|see /home/$WHO/notes
 an email address|email address|write to someone${AT}example.com
 a cross-repo issue reference|cross-repo issue reference|see foo/bar#$FOREIGN
+a cross-repo reference to a dotted name|cross-repo issue reference|see foo/.bar.baz#$NEAR
 a foreign issue number|foreign issue number|see #$FOREIGN
+another repo's name on a low number|foreign issue number|see widget#$OWN
 a private record reference|private record reference|see DR-$FOREIGN
 a private ruling reference|private record reference|see RL-$FOREIGN
 an issue URL|issue or pull request URL|see github.com/foo/bar/issues/$FOREIGN
@@ -164,6 +169,15 @@ else
     fail "a clean message was refused"
 fi
 
+it "this repo's own issue numbers are accepted"
+printf 'fix: a thing (#%s)\n\nCloses #%s\n' "$OWN" "$OWN" > "$TMP/own-number"
+if OUT="$("$ROOT/Scripts/scan-for-leaks.sh" --message "$TMP/own-number" 2>&1)"; then
+    pass
+else
+    printf '%s\n' "$OUT"
+    fail "a message naming this repo's own issue was refused"
+fi
+
 # One row a shape the message scan refuses, as the subject or in the body. A refused message names
 # no pattern, so each row matches exactly one alternative: the cross-repo number stays under the
 # foreign-number floor, and an address in a co-author trailer is set aside before the address
@@ -172,7 +186,6 @@ fi
 # rather than read as a person. A `#` line is still scanned,
 # since whether git strips it depends on how the commit was made. GitHub's merge subject is refused
 # here although history forgives it, because no hook ever sees one GitHub wrote.
-NEAR=7
 _n=0
 while IFS='|' read -r name where line <&3; do
     _n=$((_n + 1))
@@ -192,7 +205,9 @@ a macOS home path|body|See /Users/$WHO/notes.
 a Linux home path|body|See /home/$WHO/notes.
 an email address|body|Reported by someone${AT}example.com.
 a cross-repo issue reference|body|See foo/bar#$NEAR.
+a cross-repo reference to a dotted name|body|See foo/.bar.baz#$NEAR.
 an issue number|body|See #$FOREIGN for why.
+another repo's name on a low number|body|See widget#$OWN.
 a pull request number ending the subject|subject|fix: crash when the widget reloads (#$FOREIGN)
 GitHub's merge subject|subject|Merge pull request #$FOREIGN from seriouslysean/x
 a private record reference|body|See DR-$FOREIGN.
