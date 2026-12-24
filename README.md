@@ -3,11 +3,12 @@
 Aethergram sends analytics from a Swift app to a server, and only after the user has agreed.
 
 Until the app says so, `record` saves nothing, counts nothing, reads no identifier, and sends
-nothing. If the user later says no, what was collected is deleted: the queue file, the counters, and
-what was waiting to be sent. `ConsentEnforcementTests` checks this.
+nothing. If the user later says no and the app passes that on, what was collected is deleted: the
+queue file, the counters, and what was waiting to be sent. `ConsentEnforcementTests` checks this.
 
-Signals that haven't been sent yet are kept in a file, so they survive a restart. Aethergram works in
-any app and needs no other package: it talks to the server over `URLSession`.
+Unsent signals are kept in a file, so a restart doesn't lose what is already written there.
+Aethergram works in any iOS, macOS, or watchOS app and needs no other package: it talks to the server
+over `URLSession`.
 
 ## Modules
 
