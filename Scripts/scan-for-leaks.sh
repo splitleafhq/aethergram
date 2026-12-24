@@ -61,7 +61,7 @@ MESSAGE_RE="/Users/[a-zA-Z0-9]|/home/[a-zA-Z]|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.
 TRAILER_RE='^[A-Za-z][A-Za-z0-9-]*-Session(-Id)?:'
 
 # A co-author trailer in the form GitHub credits, a name and one address, names a person, and
-# GitHub writes one for the owner on a squash merge whenever the commit author is not the pull
+# GitHub writes one on a squash merge whenever the commit author is not the pull
 # request's. Its address is held to a mailbox's characters, and its `@` is dropped before
 # MESSAGE_RE reads the line, so only the address pattern stops matching it: a record id inside the
 # address, and anything in the name, is still refused. Any other co-author line is
