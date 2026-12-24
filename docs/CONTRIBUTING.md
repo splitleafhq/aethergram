@@ -95,8 +95,8 @@ its description the commit message, so write both as the commit you want on `mai
 
 An agent commits and opens the pull request. Commit messages, issues, and pull request bodies carry
 no session link, agent trailer, or agent co-author. A `Co-authored-by` naming a person, which
-GitHub adds for the owner on a squash merge when the commit author is not the pull request's, is
-the one exception.
+GitHub adds for the maintainer on a squash merge when the commit author is not the pull request's,
+is the one exception.
 
 ## Writing the test
 

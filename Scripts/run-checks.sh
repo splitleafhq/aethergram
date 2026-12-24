@@ -249,7 +249,7 @@ an issue URL in a co-author's address|body|Co-authored-by: Drizzt <github.com/fo
 EOF
 
 # A person credited the way GitHub writes it, on a squash merge or by hand, is not a leak: GitHub
-# adds one for the owner whenever the commit author is not the pull request's.
+# adds one for the maintainer whenever the commit author is not the pull request's.
 _n=0
 while IFS='|' read -r name line <&3; do
     _n=$((_n + 1))

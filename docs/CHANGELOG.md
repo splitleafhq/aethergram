@@ -5,7 +5,9 @@ What each release changed that a host can see. What a version number promises is
 
 ## 3.0.0 — 2026-12-23
 
-Two changes to the API list. The payload keeps its keys and their forms.
+**What breaks:** code that calls `load()` on `SignalQueueStorage` or `FileSignalQueueStorage` needs
+`try`, and `EnvironmentSnapshot.current()` no longer takes `fileManager:`. The data sent keeps its
+keys and their forms.
 
 - `SignalQueueStorage.load()` throws, and `FileSignalQueueStorage.load()` does when its file, or the
   directory around it, cannot be read. A conformance whose `load()` does not throw still compiles;

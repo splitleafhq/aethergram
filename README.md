@@ -1,13 +1,14 @@
 # Aethergram
 
-An app-agnostic analytics transport for Swift. Consent-gated, durable, and dependency-free: it
-talks to an ingest API over `URLSession` and pulls in no SDK to do it.
+Aethergram sends analytics from a Swift app to a server, and only after the user has agreed.
 
-Nothing is collected until the host says consent was granted. Until then `record` enqueues
-nothing, writes nothing, resolves no identifier, advances no counter, and reaches no transport. A
-later decline erases what was collected under the grant — the queue file, the retention counters,
-and the pending batch — rather than merely stopping new writes. That is the package's one
-non-negotiable property, and `ConsentEnforcementTests` asserts it.
+Until the app says so, `record` saves nothing, counts nothing, reads no identifier, and sends
+nothing. If the user later says no and the app passes that on, what was collected is deleted: the
+queue file, the counters, and what was waiting to be sent. `ConsentEnforcementTests` checks this.
+
+Unsent signals are kept in a file, so a restart doesn't lose what is already written there.
+Aethergram works in any iOS, macOS, or watchOS app and needs no other package: it talks to the server
+over `URLSession`.
 
 ## Modules
 
