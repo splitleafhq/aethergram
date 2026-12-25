@@ -3,6 +3,40 @@
 What each release changed that a host can see. What a version number promises is in
 [STABILITY.md](STABILITY.md); this file is the history that contract was applied to.
 
+## 3.0.1 — 2026-12-25
+
+Fixes only: no API changes, and the payload keeps its keys and their forms. **What a chart shows at
+the update:** a Mac's model and a Mac Catalyst build's channel change, so a chart grouped on either
+splits there.
+
+- A Mac reports its model, such as `Mac16,10`, where it reported its processor, `arm64`. This holds
+  for a macOS app, a Mac Catalyst app, and an iPad app running on a Mac.
+- A Mac Catalyst build reports the channel its signature names: `store` from the App Store, `beta`
+  from TestFlight, `dev` for any other. Every release build used to report `store`.
+- A 301, 302, or 303 keeps the batch in the queue. `URLSession` follows one with a request that leaves
+  the batch out, and the answer to that request counted as a delivery, so the batch was lost. A 307 or
+  308 is still followed, because it sends the batch again. A host whose `baseURL` answers with a 301,
+  302, or 303 sees its queue wait until `baseURL` names the new address. A redirect delegate of the
+  host's own can no longer turn a batch into a request without it.
+- A decline or a reset also deletes the copy of the queue that a process killed during a write leaves.
+  The copy now has a fixed name, so a file named like the queue file with `.unfinished` after it can
+  appear beside it. [SECURITY.md](SECURITY.md) says which copies of earlier releases an erase finds.
+- The queue file is kept out of device backups, so queued signals no longer come along to a restored
+  or a new device, where they could be sent a second time.
+- The docs said something else about sessions than the code does. They now say that a session ends
+  only when the host calls `endSession()` or its process is killed, and that a SwiftUI app on iOS or
+  watchOS ends one at `.background`, not at `.inactive`. How sessions are counted is unchanged, but a
+  host that moves to the new wiring counts fewer, because a look at Control Center no longer ends one.
+- ADOPTING.md lists the signal and parameter names that are taken, and what happens to each.
+
+### Tooling
+
+- The checks that need no Xcode run on Linux too, with Apple's swift-crypto for the tests there. No
+  host resolves it, and Linux is still not a supported platform.
+- `Scripts/scan-for-leaks.sh` lets this repository's own issue numbers pass.
+
+Closes #103.
+
 ## 3.0.0 — 2026-12-23
 
 **What breaks:** code that calls `load()` on `SignalQueueStorage` or `FileSignalQueueStorage` needs

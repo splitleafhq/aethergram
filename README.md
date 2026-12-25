@@ -24,7 +24,7 @@ and it is also what a second adapter costs: conform `SignalTransport`, change no
 ## Install
 
 ```swift
-.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.0")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.1")
 ```
 
 ```swift
