@@ -121,6 +121,12 @@ public final class SignalRecorder: Sendable {
     }
 
     /// Records a consumer signal. The configured prefix is applied here.
+    ///
+    /// Two sets of names are taken. A signal whose name, prefix included, is a
+    /// `PresetSignal` raw value is that preset to an adapter, which may send it
+    /// as its vendor's own event. A parameter under a `PayloadKey` name
+    /// replaces the package's value for that field, and an adapter treats it as
+    /// that field.
     public func record(_ name: String, parameters: [String: String] = [:], floatValue: Double? = nil) {
         requireNoReentry()
         enqueue(name: configuration.signalPrefix + name, parameters: parameters, floatValue: floatValue)
@@ -168,18 +174,22 @@ public final class SignalRecorder: Sendable {
     /// a short-lived extension process has no app foreground to key off — so
     /// the host calls it and the package counts.
     ///
+    /// The session stays open until `endSession()`. Without that call every
+    /// later activation in the process goes on with it, whatever the day, and
+    /// counts neither a session nor a day.
+    ///
     /// - Returns: Whether this call created the retention record: the session
-    ///   it opened is the first counted since install, or since the last
-    ///   erase, and the host records `recordNewInstallDetected` on it. False
-    ///   on every later session, on a repeat call in the same activation, and
-    ///   whenever collection is not permitted. The session
+    ///   it opened is the first counted since install, or since the last erase,
+    ///   and the host records `recordNewInstallDetected` on it. False on every
+    ///   later session, on a call while the session this recorder opened is
+    ///   still open, and whenever collection is not permitted. The session
     ///   `resetClosingCollection(during:)` reopens is counted by that reopen,
-    ///   so no later call reports it. A `RetentionStore` whose `load()`
-    ///   returns nil, including for a record it could not decode, reads as no
-    ///   record, and the next session reports true. Each recorder loads the
-    ///   record once, so two live processes over one store that both load it
-    ///   before either saves can each report true, and each then saves over
-    ///   the other's record.
+    ///   so no later call reports it. A `RetentionStore` whose `load()` returns
+    ///   nil, including for a record it could not decode, reads as no record,
+    ///   and the next session reports true. Each recorder loads the record
+    ///   once, so two live processes over one store that both load it before
+    ///   either saves can each report true, and each then saves over the
+    ///   other's record.
     @discardableResult
     public func beginSession() -> Bool {
         requireNoReentry()
@@ -190,7 +200,8 @@ public final class SignalRecorder: Sendable {
     }
 
     /// Closes the session opened by `beginSession()` and folds its duration
-    /// into the averages.
+    /// into the averages. Call it on every deactivation: a process that is
+    /// suspended and resumed counts its next session only if this one ended.
     ///
     /// Only a session this instance opened. One inherited from another
     /// process is left for the next `beginSession()` to close against its own
@@ -417,7 +428,7 @@ public final class SignalRecorder: Sendable {
         var retryNotBefore: ContinuousClock.Instant?
         var sessionID = ""
         /// The start this instance stamped on the session it opened, so a
-        /// repeat `beginSession()` in the same activation can be told apart
+        /// repeat `beginSession()` before `endSession()` can be told apart
         /// from one that inherits a dead process's open session.
         var openedSessionAt: Date?
 

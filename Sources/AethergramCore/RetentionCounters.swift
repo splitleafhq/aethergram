@@ -71,14 +71,14 @@ public struct RetentionRecord: Codable, Equatable, Sendable {
     public var totalSessionSeconds: Double
     /// The duration of the last completed session, or nil before the first.
     public var previousSessionSeconds: Double?
-    /// Start of the session currently open, persisted so the next activation
-    /// can close it. An app extension is killed without a callback often
-    /// enough that a session which only ends at shutdown never ends at all.
+    /// Start of the session currently open, persisted so the next process can
+    /// close it. An app extension is killed without a callback often enough
+    /// that a session which only ends at shutdown never ends at all.
     public var openSessionStartedAt: Date?
-    /// When that session last recorded a signal. Sessions close by inference
-    /// against this rather than against the clock at close time, so an
-    /// extension left open behind a locked screen reports the time it was used
-    /// rather than the time it sat there.
+    /// When that session last recorded a signal. A session whose process never
+    /// ended it closes by inference against this rather than against the clock
+    /// at close time, so an extension killed behind a locked screen reports the
+    /// time it was used rather than the time it sat there.
     public var lastActivityAt: Date?
 }
 
@@ -173,10 +173,10 @@ enum RetentionCounters {
 
     /// Closes the open session against an explicit end instant.
     ///
-    /// The consumer's deactivation hook calls this when it fires, which is more
-    /// precise than the checkpoint the next activation would otherwise infer
-    /// from. It is an optimisation, not a requirement: `recordingSessionStart`
-    /// produces a correct duration without it.
+    /// The consumer's deactivation hook calls this when it fires. Only a killed
+    /// process can do without: the next one closes its session against the
+    /// checkpoint. In a process that lives on, the recorder keeps the session
+    /// open until this ends it, across activations and days.
     static func recordingSessionEnd(
         in record: RetentionRecord,
         at date: Date

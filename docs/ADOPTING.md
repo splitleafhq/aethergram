@@ -42,6 +42,9 @@ choose by who can erase it:
 | The process's own container, such as an extension's Application Support | Only that process | A decline or reset made in another process has to be carried to it (Phase 4) |
 | An app group container | Any process in the group can reach the file | Two live stores over one file are unsupported, so the processes still coordinate the same way |
 
+The file is kept out of device backups, because a restore would bring back signals already sent or
+erased. A store of your own has to see to that itself.
+
 Conform `SignalQueueStorage` yourself only if a file is wrong for you. `Signal`'s `Codable` form is
 not API, so a conformance that stores signals encoded must treat a decode failure as an empty
 queue, as `FileSignalQueueStorage` does. Throw from `load()` only for a queue that may be there and
@@ -51,7 +54,8 @@ read.
 
 **Where the retention counters live.** Conform `RetentionStore` over storage your existing data-reset
 path already clears. This is the point of the protocol: counters kept somewhere a reset cannot
-reach mean a user who erased their data kept a retention history.
+reach mean a user who erased their data kept a retention history. Unlike the queue they belong in a
+device backup, because they count over the life of the install.
 
 **How the identifier is minted.** `clientUserProvider` is a closure returning your analytics
 identifier, unhashed. It is called only on a transmit that consent already permits, so an
@@ -152,6 +156,11 @@ configuration: a background `URLSession` fails a precondition at the first send 
 `TelemetryDeckConfiguration` traps at construction on a `baseURL` whose scheme is not `https`. A
 development server reached over `http` has to move to `https`.
 
+A redirect is followed only where the batch goes with it, as for a 307 or 308. `URLSession` turns a
+301, 302, or 303 into a request without the batch, so the transport refuses it and the batch stays
+queued: give `baseURL` the address a proxy redirects to. A delegate on a session you pass is still
+asked about each redirect first.
+
 `isTestMode` has no default on purpose. Deriving it from `DEBUG` alone is what sends Release
 simulator runs, developer-device builds, and every beta install to the live partition.
 `testPartition(for:)` answers from the build channel instead: only an App Store install is real
@@ -171,7 +180,8 @@ closes it and erases what was collected under it.
 
 1. Construct one recorder per process, owned process-wide — a static or an app-level object, not a
    view controller that can be created twice. Give each `FileSignalQueueStorage` a file of its
-   own; two live stores over one file are unsupported.
+   own; two live stores over one file are unsupported. Each writes over the other's queue, and
+   together they can leave part of one, which the next load erases.
 2. On every activation, launch included, and before anything records, adopt the stored answer
    with `recorder.updateConsent(storedAnswer)`. A recorder starts at `.neverAsked` in every process
    and reads no answer on its own. A non-granted answer adopted here erases, by design: that is
@@ -183,8 +193,11 @@ closes it and erases what was collected under it.
    processes sharing one `RetentionStore` can each get `true` for the same install, and each then
    saves over the other's record.
 4. Record.
-5. On deactivation, call `endSession()`, then `flush()`, then `flushAndWait()` inside the
-   platform's expiring-time API, cancelled when the time expires.
+5. On every deactivation, call `endSession()`, then `flush()`, then `flushAndWait()` inside the
+   platform's expiring-time API, cancelled when the time expires. A session no one ends stays open
+   for as long as the process lives: the next `beginSession()` goes on with it, so a process resumed
+   the next day counts one session and one day. Only a session whose process was killed is closed
+   for you, by the next process.
 
 A session is host-specific: an extension's active cycle is not an app foreground, so the package
 counts and you decide when. Two shapes of the same order:
@@ -192,9 +205,15 @@ counts and you decide when. Two shapes of the same order:
 | Host | Activation (steps 2–3) | Deactivation (step 5) |
 |---|---|---|
 | A Messages extension's `MSMessagesAppViewController` | `willBecomeActive(with:)` | `willResignActive(with:)` or `didResignActive(with:)` |
-| A SwiftUI app | `scenePhase` becoming `.active` | `scenePhase` leaving `.active` |
+| A SwiftUI app on iOS or watchOS | `scenePhase` becoming `.active` | `scenePhase` becoming `.background` |
 
 The view controller calls into the process-wide recorder; it does not own one.
+
+Read `scenePhase` in the `App`, where it covers every scene, not in a view. Do nothing on
+`.inactive`: Control Center, a system alert, and the app switcher pass through it and back, and
+ending the session there counts a new one for each. The `.active` that follows calls `beginSession()`
+again, which changes nothing while the session is open. On a Mac a hidden or minimized app may only
+be `.inactive`, so choose there what ends a session.
 
 **Deliver on the way out.** `flush()` is synchronous and waits until the queue writes submitted
 before it have been attempted. A write the store skips or fails is logged, not retried by the
@@ -295,6 +314,15 @@ Then replace the SDK's emit calls with `record(_:parameters:floatValue:)`, one s
 `signalPrefix` is prepended to your names so one dashboard can hold several surfaces; presets
 bypass it, because their names are the package's.
 
+These names are taken, so give a signal or parameter of your own another one:
+
+| Name | What happens to it |
+|---|---|
+| A signal that is `purchase.completed`, `error.occurred`, or `acquisition.newInstallDetected` once the prefix is applied | It goes out as the vendor's own event of that kind, without the fields `recordPurchaseCompleted` or `recordError` would have added |
+| A parameter under one of the names in `PayloadKey`, such as `purchase.type`, `error.id`, or `device.platform` | It goes out under the vendor's name for that field, in place of the package's value if there is one. An hour under `calendar.hourOfDay` is raised by one, as the vendor counts hours |
+
+Using one is right only where you mean that event or that field.
+
 Use `recordPurchaseCompleted` and `recordError` where they fit rather than hand-rolling equivalents
 — an adapter maps them onto the vendor's own events, and a hand-rolled purchase signal will not
 join with anything.
@@ -394,8 +422,16 @@ What the swap does to the data, so the dashboard's owner hears it before the cha
   behind it, which also happens after 90 days without a session and after sessions that each
   lasted under a second. `beginSession()` answers `true` only when it creates the retention record,
   so a user returning after a long absence is no longer counted as new.
+- **Each return from the background is a session.** The SDK starts a new one on iOS and watchOS only
+  after more than five minutes in the background (`Sources/TelemetryDeck/TelemetryClient.swift` at
+  2.14.1). Here the wiring in Phase 4 ends one at every trip to the background, so session counts
+  rise and the average session gets shorter.
 - **The OS versions arrive bare.** The Swift SDK sent `iOS 26.5.1`, `iOS 26.5`, and `iOS 26`; this
   package sends `26.5.1`, `26.5`, and `26`, so a chart grouped on one of them splits at the swap.
+- **A Mac Catalyst app reports the Mac's model.** The Swift SDK, at its 2.14.1 tag, sent the processor
+  there, such as `arm64` (`Sources/TelemetryDeck/Signals/Signal+Helpers.swift`); this package sends
+  the model, such as `Mac16,10`, so a chart grouped on it splits at the swap. A macOS app, and an iPad
+  app on a Mac, report the same model as before.
 - **The user hash carries over only if the input does.** The adapter sends the hex SHA-256 of
   `clientUserProvider`'s string with `salt` appended. The vendor's Swift SDK, at its 2.14.1 tag,
   hashes the same way (`Sources/TelemetryDeck/Helpers/CryptoHashing.swift`), over the signal's
@@ -413,8 +449,9 @@ Then confirm, on a real run:
 
 ## What stays yours
 
-- Signal names, parameter keys, and the values inside them. Nothing here inspects payload content,
-  so a parameter carrying a user's name publishes a user's name.
+- Signal names, parameter keys, and the values inside them, apart from the names Phase 4 lists as
+  taken. Nothing here inspects payload content, so a parameter carrying a user's name publishes a
+  user's name.
 - The consent UI and where the answer is stored. The package reads a verdict; it does not ask.
 - The analytics identifier and its disclosure.
 - The app's own privacy manifest and the App Store privacy answers. The adapter's bundle,

@@ -80,8 +80,8 @@ Each gate is first watched refusing known-bad input — a copy of the package br
 malformed manifest, a manifest declaring a linked or an extra type, a break and a stamp from the
 package's own history — so a gate that never fires cannot pass as one that passes.
 `ROOT_TESTS_FLOOR` in `run-checks.sh` catches tests that go missing; raise it in the change that
-adds tests, and lower it only with the tests it lost named. Linux has a floor of its own, two lower: its
-Foundation has no background `URLSession`, so the two tests over one are not compiled there.
+adds tests, and lower it only with the tests it lost named. Linux has a floor of its own, five lower,
+for the tests that are not compiled there. The comment beside it names them.
 
 ## Every change starts as an issue
 

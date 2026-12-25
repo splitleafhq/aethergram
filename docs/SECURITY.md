@@ -37,6 +37,13 @@ So: bytes outliving a delete the filesystem refused is that failure and not this
 restored or sent while the store that erased them is alive, or while a mark it managed to write is
 standing, is a vulnerability.
 
+A process killed while it writes the queue leaves a second copy beside the file, which nothing reads or
+sends. The next write takes its place, and an erase removes it with the queue file. Releases to 3.0.0
+left the place of that copy to the system. For an unsandboxed Mac process it was beside the queue file,
+under a name an erase now recognizes and removes, unless the directory refuses to be listed. For a
+sandboxed one, which every iOS app is, it was the system's temporary directory: no erase looks there,
+and iOS may clear it while the app is not running.
+
 In scope is anything that gets data past that gate: a path that enqueues before the check, a
 provider closure invoked while the answer is withheld, a queue file that survives a decline, a
 counter that a host's data reset cannot reach, or a grant that resurrects signals recorded under

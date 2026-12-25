@@ -18,7 +18,8 @@ import Foundation
 ///
 /// One store backs one recorder, and it owns what it is backed by. Two live
 /// stores over one file — in one process or two — is not a configuration this
-/// supports: each would write its own queue over the other's.
+/// supports: each would write its own queue over the other's, and
+/// `FileSignalQueueStorage` can lose both.
 public protocol SignalQueueStorage: Sendable {
     /// Everything persisted and not yet delivered. Empty on first read and
     /// after `purge()`.
@@ -49,18 +50,28 @@ public protocol SignalQueueStorage: Sendable {
 
 /// Atomic-file queue storage.
 ///
-/// `Data.write(to:options:[.atomic])` writes an auxiliary file and then
-/// replaces the queue file with it, so a reader finds the old queue or the new
-/// one, never part of either. Once it returns the bytes are the kernel's, not
-/// the process's, which is what survives the SIGKILL the OS hands a suspended
-/// extension without warning; a write still buffered in the process would lose
-/// the queue at exactly the moment the queue exists to survive. That is the
-/// whole claim: it is not a promise the bytes reached the storage device.
+/// A write goes to a second file beside the queue file, which then takes its
+/// name, so with one store over the file a reader finds the old queue or the
+/// new one, never part of either. The second file has a fixed name rather than
+/// the one an atomic `Data.write` makes up, so an erase can find the copy a
+/// kill between the two steps leaves. Once a write returns the bytes are the
+/// kernel's, not the process's, which is what survives the SIGKILL the OS
+/// hands a suspended extension without warning; a write still buffered in the
+/// process would lose the queue at exactly the moment the queue exists to
+/// survive. That is the whole claim: it is not a promise the bytes reached the
+/// storage device.
+///
+/// The queue stays out of device backups, because a restore would bring back
+/// signals already sent or erased. The flag belongs to a file and not to its
+/// path, so each write sets it, before the new file takes the name.
 ///
 /// It owns its file, in the sense the protocol describes. A copy of one store
-/// is the same store; a store constructed separately is not. Give a second
-/// consumer in one process a `filename` of its own, and give a second process
-/// a container of its own.
+/// is the same store; a store constructed separately is not. Two of those over
+/// one file share the second file too, so one can rename it while the other is
+/// still writing it. That leaves part of a queue under the queue file's name,
+/// and the next load erases what it cannot decode. Give a second consumer in
+/// one process a `filename` of its own, and give a second process a container
+/// of its own.
 public struct FileSignalQueueStorage: SignalQueueStorage {
     // MARK: Lifecycle
 
@@ -136,10 +147,14 @@ public struct FileSignalQueueStorage: SignalQueueStorage {
             }
             do {
                 try operations.createDirectory(fileURL.deletingLastPathComponent())
-                try operations.replaceAtomically(JSONEncoder().encode(signals), at: fileURL)
+                try operations.write(JSONEncoder().encode(signals), to: unfinishedURL)
+                excludeFromBackups(unfinishedURL)
+                try operations.replace(fileURL, with: unfinishedURL)
                 logger.debug("queue persist ok count=\(signals.count)")
             } catch {
                 logger.error("queue persist fail \(error.localizedDescription, privacy: .public)")
+                // A disk that filled up gets back what the write took of it.
+                try? operations.remove(unfinishedURL)
             }
         }
     }
@@ -161,6 +176,14 @@ public struct FileSignalQueueStorage: SignalQueueStorage {
     /// what another is protecting. Copies of the store share it, because it is
     /// about the file rather than the value.
     private let eraseOwed = OSAllocatedUnfairLock(initialState: false)
+
+    /// Where a write puts the new queue before it takes the queue file's name.
+    /// A sibling, because a rename is atomic only within a volume and a new
+    /// file takes the data protection of its directory. Never read: a kill can
+    /// leave part of a queue in it.
+    private var unfinishedURL: URL {
+        fileURL.appendingPathExtension("unfinished")
+    }
 
     /// Sibling of the queue file, because what failed is every write to the
     /// queue file itself. Its presence is the whole message; it has no
@@ -188,9 +211,24 @@ public struct FileSignalQueueStorage: SignalQueueStorage {
         }
     }
 
+    /// A refusal costs the flag and not the queue: signals in a backup are
+    /// better than signals lost.
+    private func excludeFromBackups(_ url: URL) {
+        do {
+            try operations.excludeFromBackups(url)
+        } catch {
+            logger.error("queue backup exclusion fail \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     private func erase(_ owed: inout Bool) {
         do {
-            try emptyTheQueueFile()
+            // The queue file first: it is the only one a load would restore.
+            try empty(fileURL)
+            try empty(unfinishedURL)
+            for copy in atomicWriteCopies() {
+                try empty(copy)
+            }
         } catch {
             // Nothing this store can do reaches the bytes. What it can do is
             // say so — durably where the mark can be written, and in memory
@@ -217,15 +255,27 @@ public struct FileSignalQueueStorage: SignalQueueStorage {
         }
     }
 
-    /// Returns once the queue file holds nothing.
-    private func emptyTheQueueFile() throws {
+    /// None where the directory refuses to be listed, which it then does every
+    /// time. Nothing reads these copies, so one that goes unseen costs less
+    /// than an erase that is owed for good and stops every write.
+    private func atomicWriteCopies() -> [URL] {
         do {
-            _ = try found { try operations.remove(fileURL) }
+            return try found { try operations.findAtomicWriteCopies(of: fileURL) } ?? []
+        } catch {
+            logger.error("queue copy search fail \(error.localizedDescription, privacy: .public)")
+            return []
+        }
+    }
+
+    /// Returns once the file at `url` holds nothing.
+    private func empty(_ url: URL) throws {
+        do {
+            _ = try found { try operations.remove(url) }
         } catch {
             // Removal can fail on a directory that refuses it while the file
             // itself still accepts writes. Overwriting in place reaches the
             // same postcondition: nothing left to restore under a later grant.
-            _ = try found { try operations.overwriteInPlace(Data("[]".utf8), at: fileURL) }
+            _ = try found { try operations.overwriteInPlace(Data("[]".utf8), at: url) }
         }
     }
 }
@@ -238,14 +288,21 @@ public struct FileSignalQueueStorage: SignalQueueStorage {
 /// because that decision is what a scripted fault exists to exercise.
 protocol QueueFileOperations: Sendable {
     func read(_ url: URL) throws -> Data
-    /// Leaves the old contents or the new, never a mixture.
-    func replaceAtomically(_ data: Data, at url: URL) throws
+    /// Writes `data` over whatever is there. Not atomic.
+    func write(_ data: Data, to url: URL) throws
+    func excludeFromBackups(_ url: URL) throws
+    /// Gives `replacement` the name `url`. Leaves the old file or the new one
+    /// there, never neither.
+    func replace(_ url: URL, with replacement: URL) throws
     func remove(_ url: URL) throws
     /// Writes `data` over the file where it stands, for a directory that
     /// refused the delete. Must not create the file: an erase runs before
     /// anything was granted, and a file it made would be a write consent
     /// never allowed.
     func overwriteInPlace(_ data: Data, at url: URL) throws
+    /// The copies of `url` that a kill during an atomic `Data.write` left beside
+    /// it, which is how releases to 3.0.0 wrote the queue.
+    func findAtomicWriteCopies(of url: URL) throws -> [URL]
     /// Returns when the file is there, and throws when it is not.
     func findMarker(_ url: URL) throws
     func writeMarker(_ url: URL) throws
@@ -259,8 +316,29 @@ struct FoundationQueueFileOperations: QueueFileOperations {
         try Data(contentsOf: url)
     }
 
-    func replaceAtomically(_ data: Data, at url: URL) throws {
-        try data.write(to: url, options: [.atomic])
+    func write(_ data: Data, to url: URL) throws {
+        try data.write(to: url)
+    }
+
+    func excludeFromBackups(_ url: URL) throws {
+        var url = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+    }
+
+    /// `rename(2)`, because `FileManager.moveItem` refuses a name that is taken.
+    func replace(_ url: URL, with replacement: URL) throws {
+        let result = replacement.withUnsafeFileSystemRepresentation { from in
+            url.withUnsafeFileSystemRepresentation { to -> Int32 in
+                guard let from, let to else {
+                    errno = EINVAL
+                    return -1
+                }
+                return rename(from, to)
+            }
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     func remove(_ url: URL) throws {
@@ -274,6 +352,23 @@ struct FoundationQueueFileOperations: QueueFileOperations {
         defer { try? handle.close() }
         try handle.truncate(atOffset: 0)
         try handle.write(contentsOf: data)
+    }
+
+    /// The system names such a file after the one it is to replace, followed by
+    /// `.sb-`, eight hexadecimal digits, a dash, and six characters. Anything
+    /// else that starts like the queue file may be the host's.
+    ///
+    /// Only an unsandboxed process put it here. A sandboxed one's went to the
+    /// system's temporary directory, which is the system's to clear.
+    func findAtomicWriteCopies(of url: URL) throws -> [URL] {
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".sb-"
+        return try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { name in
+                name.hasPrefix(prefix)
+                    && name.dropFirst(prefix.count).wholeMatch(of: /[0-9a-f]{8}-[0-9A-Za-z]{6}/) != nil
+            }
+            .map { directory.appendingPathComponent($0) }
     }
 
     /// Reachability rather than attributes, because the answer is presence
