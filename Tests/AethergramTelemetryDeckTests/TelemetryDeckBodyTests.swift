@@ -7,8 +7,8 @@ import Testing
 /// The shape of the encoded body, read back the way the server reads it.
 ///
 /// Every assertion here decodes `httpBody` with `JSONSerialization` rather than
-/// inspecting `TelemetryDeckSignalBody`, because a `CodingKeys` change would
-/// keep the struct assertions green while renaming every field on the wire.
+/// inspecting `TelemetryDeckEvent`, because a `CodingKeys` change would keep
+/// the struct assertions green while renaming every field on the wire.
 @Suite("TelemetryDeck body", .tags(.wireFormat))
 struct TelemetryDeckBodyTests {
     /// One partition-mapping row: a name for the failure message, the snapshot
@@ -19,8 +19,8 @@ struct TelemetryDeckBodyTests {
         let expectedIsTestMode: Bool
     }
 
-    /// The vendor's `SignalPostBody` field names, spelled here so the test is
-    /// the contract rather than a mirror of the adapter's struct.
+    /// The fields the vendor's v3 page names, spelled here so the test is the
+    /// contract rather than a mirror of the adapter's struct.
     static let vendorFields: Set<String> = [
         "receivedAt",
         "appID",
@@ -28,7 +28,6 @@ struct TelemetryDeckBodyTests {
         "sessionID",
         "type",
         "floatValue",
-        "payload",
         "isTestMode"
     ]
 
@@ -74,11 +73,23 @@ struct TelemetryDeckBodyTests {
         #expect(try TelemetryDeckFixture.bodyText(for: TelemetryDeckFixture.batch(signals: [])) == "[]")
     }
 
-    @Test("Each element carries exactly the vendor's field names")
-    func elementFieldNames() throws {
-        let element = try TelemetryDeckFixture.element(for: TelemetryDeckFixture.signal(floatValue: 1))
+    /// Parameters sit beside the package's fields, so one named like a field
+    /// could replace it, or put a string where v3 takes a number. The signal has
+    /// no `floatValue`, so its key must stay out however it is offered.
+    @Test("A parameter named like one of the package's fields never reaches the event")
+    func parametersNeverStandInForTheFields() throws {
+        let parameters = Dictionary(uniqueKeysWithValues: Self.vendorFields.map { ($0, "from-caller") })
 
-        #expect(Set(element.keys) == Self.vendorFields)
+        let element = try TelemetryDeckFixture.element(for: TelemetryDeckFixture.signal(parameters: parameters))
+
+        #expect(element as? [String: String] == [
+            "receivedAt": TelemetryDeckFixture.instantOnTheWire,
+            "appID": "test-app-id",
+            "clientUser": TelemetryDeckClientUserTests.digestOfABC,
+            "sessionID": "test-session",
+            "type": "Example.Alpha.started",
+            "isTestMode": "false"
+        ])
     }
 
     @Test("The configured app identifier rides every element")
@@ -112,11 +123,9 @@ struct TelemetryDeckBodyTests {
         #expect(sessions == ["session-before", "session-after"])
     }
 
-    /// The vendor's decoder is `.formatted("yyyy-MM-dd'T'HH:mm:ssZ")`, which
-    /// rejects the fractional-seconds ISO8601 form a default `JSONEncoder`
-    /// date strategy would not produce either. Both wrong answers land as a
-    /// 4xx the adapter drops, so the exact string is the assertion.
-    @Test("receivedAt is the recording instant, in the vendor's second-precision format")
+    /// v3 stores this as sent and refuses the whole batch where it is not an ISO
+    /// 8601 date with a time zone, so the exact string is the assertion.
+    @Test("receivedAt is the recording instant, in the vendor's documented form")
     func receivedAtIsPerSignal() throws {
         let earlier = TelemetryDeckFixture.signal(recordedAt: Date(timeIntervalSince1970: 1_000_000_000))
         let later = TelemetryDeckFixture.signal(name: "Example.Beta.sent")
@@ -124,13 +133,12 @@ struct TelemetryDeckBodyTests {
         let elements = try TelemetryDeckFixture.elements(for: TelemetryDeckFixture.batch(signals: [earlier, later]))
 
         let stamps = try elements.map { try TelemetryDeckFixture.string($0["receivedAt"], "receivedAt") }
-        #expect(stamps == ["2001-09-09T01:46:40+0000", TelemetryDeckFixture.instantOnTheWire])
+        #expect(stamps == ["2001-09-09T01:46:40+00:00", TelemetryDeckFixture.instantOnTheWire])
     }
 
-    /// The vendor's ingest doc types this field `Bool`, but the vendor's own
-    /// SDK sends the string `"true"`/`"false"`; the string is kept here for
-    /// continuity with what the SDK sends, so the raw bytes are checked as
-    /// well as the parsed value.
+    /// v3 takes the string `"true"` or `"false"` and adds no default: an event
+    /// without one counts as production. The raw bytes are checked as well as
+    /// the parsed value.
     @Test("isTestMode is a JSON string", arguments: [true, false])
     func isTestModeIsAString(isTestMode: Bool) throws {
         let configuration = TelemetryDeckFixture.configuration(isTestMode: isTestMode)
@@ -178,34 +186,11 @@ struct TelemetryDeckBodyTests {
         #expect(try TelemetryDeckFixture.string(element["isTestMode"], "isTestMode") == expected)
     }
 
-    /// Synthesised `Encodable` for `Double?` emits `encodeIfPresent`, so a nil
-    /// `floatValue` drops the key rather than sending `null`. The vendor's own
-    /// `SignalPostBody` has the identical synthesised conformance, so this is
-    /// the same body the SDK sent.
-    @Test("A nil floatValue omits the key rather than sending null")
-    func nilFloatValueOmitsKey() throws {
-        let batch = TelemetryDeckFixture.batch(signals: [TelemetryDeckFixture.signal(floatValue: nil)])
-        let element = try #require(try TelemetryDeckFixture.elements(for: batch).first)
-        let text = try TelemetryDeckFixture.bodyText(for: batch)
-
-        #expect(element["floatValue"] == nil)
-        #expect(Set(element.keys) == Self.vendorFields.subtracting(["floatValue"]))
-        #expect(!text.contains("floatValue"))
-    }
-
     @Test("A present floatValue rides as a JSON number")
     func floatValueEncodesAsNumber() throws {
         let element = try TelemetryDeckFixture.element(for: TelemetryDeckFixture.signal(floatValue: 4.99))
 
         let value = try #require(element["floatValue"] as? Double)
         #expect(value == 4.99)
-    }
-
-    @Test("An empty parameter set encodes as an empty payload object")
-    func emptyPayloadEncodesAsObject() throws {
-        let element = try TelemetryDeckFixture.element(for: TelemetryDeckFixture.signal(parameters: [:]))
-
-        let payload = try #require(element["payload"] as? [String: String])
-        #expect(payload.isEmpty)
     }
 }

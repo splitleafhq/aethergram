@@ -37,7 +37,8 @@ The `public` surface of the `Aethergram` product, reached through the umbrella i
 - `RunContextChannel`'s cases and raw values, which `EnvironmentSnapshot.channel` carries.
 - `TelemetryDeckConfiguration`, including `defaultBaseURL` and `ingestURL`, `TelemetryDeckTransport`,
   and `TelemetryDeckConfiguration.testPartition(for:)`. `TelemetryDeckConfiguration` traps at
-  construction on a `baseURL` whose scheme is not `https`. `TelemetryDeckTransport` sends over an
+  construction on a `baseURL` whose scheme is not `https`, and on a `namespace` that is empty, is `w`,
+  or has anything but ASCII letters, digits, `.`, `_`, and `-`. `TelemetryDeckTransport` sends over an
   ephemeral session with no cookie, credential, or cache store unless it is given one, and traps at
   the first send over a background `URLSession`.
 

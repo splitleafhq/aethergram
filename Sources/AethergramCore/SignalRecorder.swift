@@ -126,7 +126,8 @@ public final class SignalRecorder: Sendable {
     /// `PresetSignal` raw value is that preset to an adapter, which may send it
     /// as its vendor's own event. A parameter under a `PayloadKey` name
     /// replaces the package's value for that field, and an adapter treats it as
-    /// that field.
+    /// that field. An adapter can take further names for its vendor's own
+    /// fields, and change the characters its vendor refuses in a name.
     public func record(_ name: String, parameters: [String: String] = [:], floatValue: Double? = nil) {
         requireNoReentry()
         enqueue(name: configuration.signalPrefix + name, parameters: parameters, floatValue: floatValue)

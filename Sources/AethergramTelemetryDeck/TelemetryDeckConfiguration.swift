@@ -15,8 +15,8 @@ public struct TelemetryDeckConfiguration: Sendable {
     ///   - salt: Mixed into the client identifier before hashing. Defaults to
     ///     empty, which is the SDK's own default — changing it re-buckets every
     ///     existing user, so it stays empty for continuity, not by oversight.
-    ///   - namespace: Vendor-documented segregation. Omitted by default,
-    ///     which is the SDK's own behaviour.
+    ///   - namespace: The organization's namespace, from the vendor's
+    ///     dashboard. It is part of the address, and v3 has none without it.
     ///   - baseURL: The ingest host. Defaults to `defaultBaseURL`; the path
     ///     is built onto it by `ingestURL`.
     ///   - isTestMode: No default. A silent DEBUG-only default is exactly the
@@ -27,16 +27,24 @@ public struct TelemetryDeckConfiguration: Sendable {
     /// - Precondition: `baseURL`'s scheme is `https`, in any case. Anything
     ///   else traps here, at construction: an `http` base would post every
     ///   signal, the hashed user included, in cleartext.
+    /// - Precondition: `namespace` is one or more ASCII letters, digits, `.`,
+    ///   `_`, or `-`, and is not `w`, which the vendor keeps for websites.
+    ///   Anything else traps here: v3 refuses every batch sent to it, and a
+    ///   refused batch is dropped.
     public init(
         appID: String,
         salt: String = "",
-        namespace: String? = nil,
+        namespace: String,
         baseURL: URL = TelemetryDeckConfiguration.defaultBaseURL,
         isTestMode: Bool
     ) {
         precondition(
             baseURL.scheme?.lowercased() == "https",
             "TelemetryDeckConfiguration.baseURL must use https"
+        )
+        precondition(
+            !namespace.isEmpty && TelemetryDeckWireNames.isAllowed(namespace) && namespace != "w",
+            "TelemetryDeckConfiguration.namespace must be the dashboard's: letters, digits, '.', '_', '-', and not 'w'"
         )
         self.appID = appID
         self.salt = salt
@@ -59,26 +67,25 @@ public struct TelemetryDeckConfiguration: Sendable {
     public let appID: String
     /// Appended to the client identifier before it is hashed.
     public let salt: String
-    /// The ingest namespace, or nil for the default path.
-    public let namespace: String?
+    /// The organization's namespace, the last component of `ingestURL`.
+    public let namespace: String
     /// The ingest host `ingestURL` is built on.
     public let baseURL: URL
     /// Whether signals go to the vendor's test partition. Sent on every
     /// signal.
     public let isTestMode: Bool
 
-    /// `v2/namespace/{ns}/` when a namespace is set, `v2/` otherwise — the
-    /// vendor's documented ingest shape.
+    /// `v3/{namespace}/` on `baseURL`, the vendor's documented address.
     ///
     /// The path is assembled explicitly rather than through `appending(path:)`
     /// because Foundation 6.2 and 6.3 disagree on that call's separator
-    /// handling: a base URL already ending in a slash yields `v2//` on one and
-    /// `v2/` on the other. Writing each separator exactly once here makes the
-    /// URL identical on every Foundation. Every trailing slash is stripped
-    /// rather than one, so a base ending in `//` cannot leave a doubled
-    /// separator behind. Work happens on the *encoded* path so an encoded base
-    /// segment survives verbatim, and the namespace is encoded as a single
-    /// component, so a slash inside it stays data.
+    /// handling: with a base URL already ending in a slash, one doubles the
+    /// separator and the other does not. Writing each separator exactly once
+    /// here makes the URL identical on every Foundation. Every trailing slash
+    /// is stripped rather than one, so a base ending in `//` cannot leave a
+    /// doubled separator behind. Work happens on the *encoded* path so an
+    /// encoded base segment survives verbatim; the namespace holds nothing
+    /// that needs encoding.
     ///
     /// A base URL carrying a query or fragment is outside this configuration's
     /// contract; both ride through onto the ingest URL untouched.
@@ -90,11 +97,7 @@ public struct TelemetryDeckConfiguration: Sendable {
         while path.hasSuffix("/") {
             path.removeLast()
         }
-        path += "/v2/"
-        if let namespace, !namespace.isEmpty {
-            path += "namespace/\(Self.encodedPathSegment(namespace))/"
-        }
-        components.percentEncodedPath = path
+        components.percentEncodedPath = path + "/v3/\(namespace)/"
         guard let url = components.url else {
             preconditionFailure("Appending an encoded path to absolute components must recompose")
         }
@@ -114,18 +117,5 @@ public struct TelemetryDeckConfiguration: Sendable {
     /// so anything else already covers every one of those cases.
     public static func testPartition(for snapshot: EnvironmentSnapshot) -> Bool {
         snapshot.channel != .store
-    }
-
-    // MARK: Private
-
-    /// `.urlPathAllowed` permits `/`, which would let a namespace invent path
-    /// structure; removing it keeps the namespace one component.
-    private static func encodedPathSegment(_ segment: String) -> String {
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove("/")
-        guard let encoded = segment.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            preconditionFailure("Percent-encoding a String against a CharacterSet must succeed")
-        }
-        return encoded
     }
 }
