@@ -180,6 +180,25 @@ struct SignalQueueDurabilityTests {
         #expect(fixture.storage.persistCallCount <= names.count)
     }
 
+    // Linux's Foundation cannot set or read the flag.
+    #if !os(Linux)
+        /// In a device backup, the queue outlives an erase: a restore brings
+        /// back signals a decline removed, and a second device sends the first
+        /// one's. The flag belongs to the file, and each write makes a new one,
+        /// so the second write is the one that shows it holds.
+        @Test("The queue file stays out of backups after every write")
+        func queueFileStaysOutOfBackups() throws {
+            let directory = try #require(TestTempDirectory.url)
+            let storage = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
+
+            for name in ["first", "second"] {
+                storage.persist([Signal(name: name, sessionID: "s", recordedAt: Date(timeIntervalSince1970: 0))])
+                let file = directory.appendingPathComponent("aethergram-signal-queue.json")
+                #expect(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+            }
+        }
+    #endif
+
     /// Past the cap the oldest signals go, because the recent ones describe the
     /// version someone is actually running.
     @Test("Queue overflow drops the oldest signals and keeps the newest")

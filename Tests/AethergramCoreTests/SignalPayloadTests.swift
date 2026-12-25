@@ -451,6 +451,17 @@ struct SignalPayloadTests {
         #expect(snapshot.parameters[PayloadKey.runContextLanguage] == "en")
     }
 
+    // Not on Linux, which has no Mac to name.
+    #if os(macOS)
+        /// `uname` names the processor on a Mac, so every one of them reported
+        /// `arm64` or `x86_64` as its model.
+        @Test("A Mac reports its model, not its processor")
+        func macReportsItsModel() {
+            let model = EnvironmentSnapshot.current().modelName
+            #expect(model.contains("Mac"), "\(model) names no Mac")
+        }
+    #endif
+
     /// The vendor defines the user's language as the one they most prefer on
     /// the device, which the app may not be localized in, and the run
     /// context's as the one the app runs in. Read from the locale alone, both

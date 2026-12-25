@@ -12,9 +12,12 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
 
     enum Operation: Equatable {
         case read
+        case write
+        case excludeFromBackups
         case replace
         case remove
         case overwrite
+        case findCopies
         case findMarker
         case writeMarker
         case removeMarker
@@ -23,7 +26,7 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
         /// Whether the call can change what is on disk.
         var writes: Bool {
             switch self {
-            case .read, .findMarker: false
+            case .read, .findCopies, .findMarker: false
             default: true
             }
         }
@@ -53,9 +56,19 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
         return try real.read(url)
     }
 
-    func replaceAtomically(_ data: Data, at url: URL) throws {
+    func write(_ data: Data, to url: URL) throws {
+        try enter(.write)
+        try real.write(data, to: url)
+    }
+
+    func excludeFromBackups(_ url: URL) throws {
+        try enter(.excludeFromBackups)
+        try real.excludeFromBackups(url)
+    }
+
+    func replace(_ url: URL, with replacement: URL) throws {
         try enter(.replace)
-        try real.replaceAtomically(data, at: url)
+        try real.replace(url, with: replacement)
     }
 
     func remove(_ url: URL) throws {
@@ -66,6 +79,11 @@ final class FaultingFileOperations: QueueFileOperations, @unchecked Sendable {
     func overwriteInPlace(_ data: Data, at url: URL) throws {
         try enter(.overwrite)
         try real.overwriteInPlace(data, at: url)
+    }
+
+    func findAtomicWriteCopies(of url: URL) throws -> [URL] {
+        try enter(.findCopies)
+        return try real.findAtomicWriteCopies(of: url)
     }
 
     func findMarker(_ url: URL) throws {

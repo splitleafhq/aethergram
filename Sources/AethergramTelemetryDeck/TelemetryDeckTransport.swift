@@ -57,6 +57,11 @@ public struct TelemetryDeckTransport: SignalTransport {
     /// | A thrown error, cancellation included | `retryable` |
     /// | A batch that cannot be encoded | `permanent` |
     ///
+    /// A redirect is followed only as a POST, which is what a 307 or 308 asks
+    /// for, and the target's reply is then the one mapped. A 301, 302, or 303
+    /// becomes a GET with no body, so it is not followed and is itself the
+    /// reply. A delegate on the host's own session still decides first.
+    ///
     /// Cancellation reaches the request through `URLSession`, so an erase
     /// that cancels the drain stops a send still in flight.
     ///
@@ -84,7 +89,7 @@ public struct TelemetryDeckTransport: SignalTransport {
             "post count=\(batch.signals.count) testMode=\(configuration.isTestMode, privacy: .public)"
         )
         do {
-            let (_, response) = try await session.data(for: request)
+            let (_, response) = try await session.data(for: request, delegate: BodyKeepingRedirects())
             return Self.outcome(for: response)
         } catch let error as URLError {
             return .retryable(reason: "urlerror-\(error.code.rawValue)")
@@ -179,6 +184,46 @@ public struct TelemetryDeckTransport: SignalTransport {
     private static func sha256(_ value: String) -> String {
         let digest = SHA256.hash(data: Data(value.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Follows no redirect that leaves the batch behind.
+///
+/// Given to the one task rather than to a session, because the session may be
+/// the host's and its delegate cannot be replaced. The task still asks that
+/// delegate about everything not answered here.
+private final class BodyKeepingRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        let follow: @Sendable (URLRequest?) -> Void = { next in
+            completionHandler(next?.httpMethod == "POST" ? next : nil)
+        }
+        // Answering here keeps the question from the host's delegate, which may
+        // refuse a redirect this would follow, or post the batch again itself.
+        guard let host = session.delegate as? any URLSessionTaskDelegate else { return follow(request) }
+        #if canImport(ObjectiveC)
+            let asked: Void? = host.urlSession?(
+                session,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: request,
+                completionHandler: follow
+            )
+            if asked == nil { follow(request) }
+        #else
+            host.urlSession(
+                session,
+                task: task,
+                willPerformHTTPRedirection: response,
+                newRequest: request,
+                completionHandler: follow
+            )
+        #endif
     }
 }
 

@@ -65,6 +65,35 @@ struct TelemetryDeckTransportOutcomeTests {
         #expect(outcome == .delivered)
     }
 
+    // Linux's Foundation cannot redirect from a stubbed protocol.
+    #if !os(Linux)
+        /// `URLSession` follows a 302 as a GET with no body, and the target's
+        /// 200 was read as the batch's: the queue dropped signals nobody
+        /// received. A 307 takes the body along, so its target's answer counts,
+        /// unless the host's own session refuses to follow it.
+        @Test("A redirect delivers only where the body goes with it", arguments: [
+            (302, false, TransportOutcome.retryable(reason: "http-302")),
+            (307, false, .delivered),
+            (307, true, .retryable(reason: "http-307"))
+        ])
+        func redirectDeliversOnlyWithTheBody(code: Int, hostRefuses: Bool, expected: TransportOutcome) async throws {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [RedirectingURLProtocol.self]
+            let session = URLSession(
+                configuration: configuration,
+                delegate: hostRefuses ? RedirectRefusingDelegate() : nil,
+                delegateQueue: nil
+            )
+            let base = try TelemetryDeckFixture.url("https://ingest.example.test/\(code)")
+            let transport = TelemetryDeckFixture.transport(
+                configuration: TelemetryDeckFixture.configuration(baseURL: base),
+                session: session
+            )
+
+            #expect(await transport.send(TelemetryDeckFixture.batch()) == expected)
+        }
+    #endif
+
     // MARK: Private
 
     private static func response(_ code: Int) throws -> HTTPURLResponse {
@@ -104,3 +133,48 @@ private final class StubURLProtocol: URLProtocol {
 
     override func stopLoading() {}
 }
+
+#if !os(Linux)
+    /// Redirects a POST with the status its path starts with, turning it into the
+    /// request `URLSession` makes of it, and answers whatever arrives with a 200.
+    private final class RedirectingURLProtocol: URLProtocol {
+        override static func canInit(with _: URLRequest) -> Bool {
+            true
+        }
+
+        override static func canonicalRequest(for request: URLRequest) -> URLRequest {
+            request
+        }
+
+        override func startLoading() {
+            guard let url = request.url else { return }
+            let code = url.pathComponents.dropFirst().first.flatMap { Int($0) }
+            guard let response = HTTPURLResponse(
+                url: url, statusCode: code ?? 200, httpVersion: "HTTP/1.1", headerFields: nil
+            ) else { return }
+            if let code {
+                var next = URLRequest(url: url.deletingLastPathComponent().deletingLastPathComponent())
+                next.httpMethod = code == 302 ? "GET" : request.httpMethod
+                client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+            }
+            // What is left to read where nothing follows the redirect.
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    /// A host that lets no redirect take its request anywhere else.
+    private final class RedirectRefusingDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _: URLSession,
+            task _: URLSessionTask,
+            willPerformHTTPRedirection _: HTTPURLResponse,
+            newRequest _: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+#endif

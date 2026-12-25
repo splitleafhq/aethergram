@@ -138,7 +138,9 @@ built at its floor by the checks, not tested: the suite runs on macOS and Linux.
 package's tests and is not a supported platform. macOS is a build
 and test host, not a shipping channel: `EnvironmentSnapshot` reports every macOS run as `dev`, so
 `TelemetryDeckConfiguration.testPartition(for:)` puts every macOS install in the test partition,
-and a macOS host that ships must supply `isTestMode` itself.
+and a macOS host that ships must supply `isTestMode` itself. A Mac Catalyst build is told apart by
+its signature: `store` from the App Store, `beta` from TestFlight, `dev` otherwise. The checks do not
+build it.
 
 ## Privacy manifest
 

@@ -80,9 +80,13 @@ if recorder.beginSession() {
 }
 recorder.record("Session.started", parameters: ["surface": "home"])
 
-// On the way out: queued signals to disk now, then a send. Run the await
-// inside the platform's expiring-time API and cancel it when the time runs
-// out; docs/ADOPTING.md has the pattern for an app and for an app extension.
+// On the way out, every time: end the session, or the next activation in this
+// process goes on with it and counts neither a new session nor a new day.
+recorder.endSession()
+
+// Then queued signals to disk now, and a send. Run the await inside the
+// platform's expiring-time API and cancel it when the time runs out;
+// docs/ADOPTING.md has the pattern for an app and for an app extension.
 recorder.flush()
 await recorder.flushAndWait()
 
@@ -93,6 +97,11 @@ recorder.resetClosingCollection { rotateMyAnalyticsIdentifier() }
 
 Signal names are yours. The package prefixes them with `signalPrefix` and otherwise does not
 interpret them, because names are your domain vocabulary.
+
+A few are taken. With the prefix applied, `purchase.completed`, `error.occurred`, and
+`acquisition.newInstallDetected` are the package's own events, and a parameter under one of the names
+in `PayloadKey` replaces the package's value for that field. [ADOPTING.md](docs/ADOPTING.md) says
+what happens to each.
 
 ## What it does with a signal
 

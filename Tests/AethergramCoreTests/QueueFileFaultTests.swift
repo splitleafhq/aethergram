@@ -28,7 +28,8 @@ struct QueueFileFaultTests {
 
         storage.purge()
 
-        #expect(operations.writes == [.remove, .overwrite, .removeMarker])
+        // The second remove is the file a write puts the new queue in.
+        #expect(operations.writes == [.remove, .overwrite, .remove, .removeMarker])
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(queueFilename).path))
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
         if directoryMissing {
@@ -46,7 +47,7 @@ struct QueueFileFaultTests {
 
         storage.purge()
 
-        #expect(operations.writes == [.remove, .overwrite, .removeMarker])
+        #expect(operations.writes == [.remove, .overwrite, .remove, .removeMarker])
         // The bytes, because a load purges what it cannot decode and would hide a tail left behind.
         #expect(try Data(contentsOf: directory.appendingPathComponent(queueFilename)) == Data("[]".utf8))
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
@@ -65,7 +66,7 @@ struct QueueFileFaultTests {
 
         storage.purge()
 
-        #expect(operations.writes == [.remove, .overwrite, .removeMarker])
+        #expect(operations.writes == [.remove, .overwrite, .remove, .removeMarker])
         #expect(try freshLoad(directory).isEmpty)
     }
 
@@ -84,6 +85,53 @@ struct QueueFileFaultTests {
         storage.persist(signals("later"))
 
         #expect(try freshLoad(directory).map(\.name) == ["later"])
+    }
+
+    /// The look for the copies of earlier releases lists the directory, and one
+    /// that takes files but refuses the listing refuses it every time. Counted
+    /// as a refused erase, that marked the queue before anything was granted
+    /// and stopped every write after it.
+    @Test("An erase that cannot list the directory leaves no mark, and the next write is kept")
+    func unlistableDirectoryStillErases() throws {
+        let directory = try #require(TestTempDirectory.url)
+        let operations = FaultingFileOperations()
+        operations.script(.findCopies, .refuse(CocoaError(.fileReadNoPermission)), times: 2)
+        let storage = faultingStore(directory, operations)
+
+        storage.purge()
+        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(markerFilename).path))
+
+        storage.persist(signals("later"))
+        #expect(try freshLoad(directory).map(\.name) == ["later"])
+    }
+
+    // MARK: Writes that are killed
+
+    /// A process killed between writing the new queue and renaming it into
+    /// place leaves a whole copy of it, and an erase that removes only the
+    /// queue file leaves that copy on disk for good. Releases to 3.0.0 left
+    /// theirs under a name the system made up.
+    @Test("A decline removes each copy a killed write left, and nothing that is not the queue's")
+    func declineRemovesTheCopiesOfAKilledWrite() throws {
+        let directory = try #require(TestTempDirectory.url)
+        let operations = FaultingFileOperations()
+        let storage = faultingStore(directory, operations)
+        storage.persist(signals("before"))
+        // What a kill skips: the rename, and the tidying up after it.
+        operations.script(.replace, .refuse(CocoaError(.fileWriteUnknown)))
+        operations.script(.remove, .refuse(CocoaError(.fileWriteUnknown)))
+        storage.persist(signals("before", "killed"))
+        let notOurs = ["\(queueFilename).sb-notes", "notes.json.sb-0123abcd-aM2AUq"]
+        for name in ["\(queueFilename).sb-0123abcd-aM2AUq"] + notOurs {
+            try JSONEncoder().encode(signals("copy")).write(to: directory.appendingPathComponent(name))
+        }
+        // The queue file, the copy of the killed write, and the three above.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).count == 5)
+
+        let next = FileSignalQueueStorage(directory: directory, logSubsystem: testLogSubsystem)
+        recorder(over: next, transport: SpyTransport()).updateConsent(.declined)
+
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: directory.path)) == Set(notOurs))
     }
 
     // MARK: Reads that fail
