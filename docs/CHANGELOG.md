@@ -32,8 +32,8 @@ once. More on each below.
 - v3 refuses a whole batch over one name with any character but those a namespace may have, so the
   adapter sends any other as `_`. v2 replaced unsafe characters in a parameter's name on the server,
   but the vendor does not say which, and says nothing about a signal's name. So one like `Cart opened`
-  can show as `Cart_opened` from now on. Of two parameters that end up with one name, the one that needed no change is sent, or else the first in
-  sorted order.
+  can show as `Cart_opened` from now on. Of two parameters that end up with one name, the one that
+  needed no change is sent, or else the first in sorted order.
 - An event over 1,000,000 bytes is never sent, because v3 would refuse the whole batch with it. The rest
   of the batch is sent.
 - The device sends the same user hash as before. The server salts and hashes it again, and the vendor
