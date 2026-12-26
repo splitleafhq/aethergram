@@ -277,10 +277,12 @@ struct TelemetryDeckDefaultPayloadContractTests {
         try date(day: 5, hour: 0, minute: 30)
     }
 
-    /// The payload of one consumer signal, recorded as a host records it.
+    /// The parameters of one consumer signal, recorded as a host records it:
+    /// what the event holds beside the vendor's own fields.
     private static func recordedPayload(at date: Date) async throws -> [String: String] {
         let element = try await recordedElement(at: date) { $0.record("Example.Alpha.started") }
-        return try #require(element["payload"] as? [String: String])
+        let parameters = element.filter { !TelemetryDeckBodyTests.vendorFields.contains($0.key) }
+        return try #require(parameters as? [String: String])
     }
 
     /// Records through a recorder, captures the batch at its transport, and

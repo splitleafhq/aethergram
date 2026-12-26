@@ -16,14 +16,14 @@ enum TelemetryDeckFixture {
     /// string is exact under a formatter with no fractional-seconds field.
     static let instant = Date(timeIntervalSince1970: 1_700_000_000)
 
-    /// What `instant` must look like on the wire. `Z` in `DateFormatter` is the
-    /// RFC 822 form, so the offset is `+0000`, not a literal `Z`.
-    static let instantOnTheWire = "2023-11-14T22:13:20+0000"
+    /// What `instant` must look like on the wire: the form of the vendor's own
+    /// example, `2026-09-24T10:15:00+00:00`.
+    static let instantOnTheWire = "2023-11-14T22:13:20+00:00"
 
     static func configuration(
         appID: String = "test-app-id",
         salt: String = "",
-        namespace: String? = nil,
+        namespace: String = "com.example",
         baseURL: URL = TelemetryDeckConfiguration.defaultBaseURL,
         isTestMode: Bool = false
     ) -> TelemetryDeckConfiguration {
@@ -82,7 +82,7 @@ enum TelemetryDeckFixture {
     ) throws -> [[String: Any]] {
         let data = try body(for: batch, configuration: configuration)
         let json = try JSONSerialization.jsonObject(with: data)
-        return try #require(json as? [[String: Any]], "v2 ingest takes a JSON array of signal objects")
+        return try #require(json as? [[String: Any]], "v3 ingest takes a JSON array of events")
     }
 
     static func element(
@@ -93,12 +93,19 @@ enum TelemetryDeckFixture {
         return try #require(elements.first)
     }
 
+    static func request(
+        for batch: SignalBatch = TelemetryDeckFixture.batch(),
+        configuration: TelemetryDeckConfiguration = TelemetryDeckFixture.configuration()
+    ) throws -> URLRequest {
+        let transport = transport(configuration: configuration)
+        return try transport.makeRequest(for: transport.encodedEvents(for: batch))
+    }
+
     static func body(
         for batch: SignalBatch = TelemetryDeckFixture.batch(),
         configuration: TelemetryDeckConfiguration = TelemetryDeckFixture.configuration()
     ) throws -> Data {
-        let request = try transport(configuration: configuration).makeRequest(for: batch)
-        return try #require(request.httpBody)
+        try #require(request(for: batch, configuration: configuration).httpBody)
     }
 
     static func bodyText(

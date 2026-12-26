@@ -3,6 +3,46 @@
 What each release changed that a host can see. What a version number promises is in
 [STABILITY.md](STABILITY.md); this file is the history that contract was applied to.
 
+## 4.0.0 — 2026-12-25
+
+**What breaks:** `TelemetryDeckConfiguration` needs a `namespace`, because signals now go to
+TelemetryDeck's v3 ingest interface instead of v2.
+
+**What a host has to do:**
+
+- Pass `namespace:`, your organization's. TelemetryDeck's dashboard shows it, and an organization
+  without one sets it at `https://dashboard.telemetrydeck.com/namespace`.
+- Compare your signal and parameter names with the ones [ADOPTING.md](ADOPTING.md) lists as taken. The
+  list is longer.
+- A server of your own behind `baseURL` has to answer `/v3/{namespace}/` and take the new events.
+
+**What a chart shows at the update:** a signal that waited on the device is counted on the day it was
+recorded. The parameters keep their values, still strings. A signal or parameter whose name has only
+characters v3 takes keeps that name; any other can show under a new one. Every user can count as new
+once. More on each below.
+
+- v2 moved a date older than 24 hours to exactly 24 hours ago, so signals from an offline weekend were
+  counted on the wrong day, and one in the future to now. v3 stores the date as sent. A device whose
+  clock is wrong is therefore counted on the day its clock says.
+- `TelemetryDeckConfiguration.namespace` is a `String`, no longer optional. A namespace v3 does not take
+  traps at construction: an empty one, `w`, or one with anything but ASCII letters, digits, `.`, `_`, and
+  `-`. v3 refuses every batch sent to one of those.
+- Parameters sit beside the event's own fields, not in a `payload` of their own. One named `appID`,
+  `clientUser`, `receivedAt`, `type`, `sessionID`, `isTestMode`, or `floatValue` is not sent.
+- v3 refuses a whole batch over one name with any character but those a namespace may have, so the
+  adapter sends any other as `_`. v2 replaced unsafe characters in a parameter's name on the server,
+  but the vendor does not say which, and says nothing about a signal's name. So one like `Cart opened`
+  can show as `Cart_opened` from now on. Of two parameters that end up with one name, the one that
+  needed no change is sent, or else the first in sorted order.
+- An event over 1,000,000 bytes is never sent, because v3 would refuse the whole batch with it. The rest
+  of the batch is sent.
+- The device sends the same user hash as before. The server salts and hashes it again, and the vendor
+  does not say whether v2 and v3 use the same salt. If they do not, every user counts as new once.
+- The server writes `events.v3` into `TelemetryDeck.API.Ingest.version`, where v2 wrote `v2`, adds your
+  namespace as `TelemetryDeck.API.namespace`, and no longer adds `telemetryAPIVersion` or its `payload`
+  list. A chart that reads one of them changes.
+- A queue that 3.x left on the device is sent.
+
 ## 3.0.1 — 2026-12-25
 
 Fixes only: no API changes, and the payload keeps its keys and their forms. **What a chart shows at

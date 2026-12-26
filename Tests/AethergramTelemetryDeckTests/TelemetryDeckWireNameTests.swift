@@ -150,6 +150,51 @@ struct TelemetryDeckWireNameTests {
         }
     }
 
+    /// v3 takes only ASCII letters, digits, `.`, `_`, and `-` in a key or a type,
+    /// and refuses the whole batch over any other. Each scalar becomes one
+    /// underscore, as the vendor's SDK does it at 3.0.2 (`IngestIdentifier.swift`).
+    @Test("A character v3 refuses goes out as an underscore, in a key and in a type", arguments: [
+        ("Cart opened (new)", "Cart_opened__new_"),
+        ("Gr\u{F6}\u{DF}e", "Gr__e"),
+        ("a\u{1F469}\u{200D}\u{1F4BB}b", "a___b")
+    ])
+    func refusedCharactersAreReplaced(name: String, onTheWire: String) {
+        #expect(TelemetryDeckWireNames.signalName(for: name) == onTheWire)
+        #expect(TelemetryDeckWireNames.payload(from: [name: "value"]) == [onTheWire: "value"])
+    }
+
+    /// Two keys can become one. Which value is sent must not depend on the
+    /// dictionary's order, which differs per process: a chart would read a
+    /// different one from each launch.
+    @Test("Of keys that become the same, one wins in every iteration order", arguments: [
+        (["item_count": "as spelled", "item count": "space", "item/count": "slash"], "as spelled"),
+        (["item count": "space", "item/count": "slash"], "space")
+    ])
+    func collidingKeysHaveOneWinner(colliding: [String: String], winner: String) {
+        for fillerCount in 0 ..< 64 {
+            var parameters = colliding
+            for index in 0 ..< fillerCount {
+                parameters["filler.\(index)"] = "\(index)"
+            }
+
+            let mapped = TelemetryDeckWireNames.payload(from: parameters)
+
+            #expect(mapped["item_count"] == winner, "lost with \(fillerCount) filler keys")
+        }
+    }
+
+    /// The vendor's SDK leaves both out at 3.0.2: an empty name is none that v3
+    /// says it takes.
+    @Test("An empty key and an empty type are left out of the event")
+    func emptyNamesAreLeftOut() throws {
+        let element = try TelemetryDeckFixture.element(
+            for: TelemetryDeckFixture.signal(name: "", parameters: ["": "value"])
+        )
+
+        #expect(element["type"] == nil)
+        #expect(element[""] == nil)
+    }
+
     @Test("A beta channel also emits the vendor's legacy isTestFlight flag")
     func betaChannelEmitsLegacyTestFlightFlag() {
         let mapped = TelemetryDeckWireNames.payload(
@@ -248,11 +293,11 @@ struct TelemetryDeckWireNameTests {
         let element = try TelemetryDeckFixture.element(for: signal)
 
         #expect(try TelemetryDeckFixture.string(element["type"], "type") == "TelemetryDeck.Purchase.completed")
-        let payload = try #require(element["payload"] as? [String: String])
-        #expect(payload["TelemetryDeck.Purchase.productID"] == "com.example.app.product.one")
-        #expect(payload["TelemetryDeck.Calendar.hourOfDay"] == "24")
-        #expect(payload["itemID"] == "first")
-        #expect(payload["purchase.productID"] == nil)
+        let productID = try TelemetryDeckFixture.string(element["TelemetryDeck.Purchase.productID"], "productID")
+        #expect(productID == "com.example.app.product.one")
+        #expect(try TelemetryDeckFixture.string(element["TelemetryDeck.Calendar.hourOfDay"], "hourOfDay") == "24")
+        #expect(try TelemetryDeckFixture.string(element["itemID"], "itemID") == "first")
+        #expect(element["purchase.productID"] == nil)
     }
 
     // MARK: Private

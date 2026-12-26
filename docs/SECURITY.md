@@ -56,9 +56,10 @@ wire and nothing else, so anything an adapter writes to disk is a bug in this mo
 ## What the package does not cover
 
 The package does not decide what a signal means. Names, parameter keys, and values are the host's,
-and a host that puts a user's name in a parameter has published a user's name. Nothing here
-inspects payload content, and a report that this package transmitted what a caller handed it is
-not a vulnerability.
+and a host that puts a user's name in a parameter has published a user's name. The adapter changes or
+leaves out what its vendor would refuse, such as a character in a name, but nothing here looks at what
+a name or a value says, and a report that this package transmitted what a caller handed it is not a
+vulnerability.
 
 Nor is the identifier the package's. `clientUserProvider` is the host's, called only on a transmit
 consent already permits; how it is derived, whether it is stable, and whether it is reversible are
@@ -68,5 +69,5 @@ The queue file is a normal file in a directory the host chose. It has the permis
 directory has, and an attacker who can write there can write to the whole container. No file
 layout changes that, and reports resting on that access are not vulnerabilities in this model.
 
-The vendor `appID` is public by that vendor's convention and ships in every binary. Finding it in
-a binary is expected.
+The vendor `appID` is public by that vendor's convention, and it and the `namespace` ship in every
+binary. Finding either in a binary is expected.

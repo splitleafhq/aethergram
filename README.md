@@ -15,7 +15,7 @@ over `URLSession`.
 | Module | What it holds |
 |---|---|
 | `AethergramCore` | The signal type, the durable queue, batching, backoff, consent state and enforcement, retention counters, and the `SignalTransport` protocol. Knows no vendor. |
-| `AethergramTelemetryDeck` | One conformance to `SignalTransport`: the v2 ingest body, the endpoint, and the canonical-to-vendor wire-name table. The only module that knows a vendor exists. |
+| `AethergramTelemetryDeck` | One conformance to `SignalTransport`: the v3 ingest body, the endpoint, and the canonical-to-vendor wire-name table. The only module that knows a vendor exists. |
 | `Aethergram` | The umbrella, and the only product. `@_exported` re-exports of the two above. |
 
 Deleting the adapter leaves the core compiling. That is the test of whether the boundary is real,
@@ -24,7 +24,7 @@ and it is also what a second adapter costs: conform `SignalTransport`, change no
 ## Install
 
 ```swift
-.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.1")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "4.0.0")
 ```
 
 ```swift
@@ -50,6 +50,7 @@ let recorder = SignalRecorder(
     transport: TelemetryDeckTransport(
         configuration: TelemetryDeckConfiguration(
             appID: "<your dashboard app id>",
+            namespace: "<your dashboard namespace>",
             isTestMode: TelemetryDeckConfiguration.testPartition(for: .current())
         ),
         logSubsystem: "com.example.app"
@@ -95,13 +96,20 @@ await recorder.flushAndWait()
 recorder.resetClosingCollection { rotateMyAnalyticsIdentifier() }
 ```
 
+TelemetryDeck's dashboard shows both values. The namespace is your organization's, and
+[ADOPTING.md](docs/ADOPTING.md) says where to set one if there is none. An empty one, `w`, or one with
+anything but ASCII letters, digits, `.`, `_`, and `-` traps at construction, because the server refuses
+every batch sent to it.
+
 Signal names are yours. The package prefixes them with `signalPrefix` and otherwise does not
-interpret them, because names are your domain vocabulary.
+interpret them, because names are your domain vocabulary. The server takes the same characters in a
+name as in a namespace, so the adapter sends any other as `_`.
 
 A few are taken. With the prefix applied, `purchase.completed`, `error.occurred`, and
 `acquisition.newInstallDetected` are the package's own events, and a parameter under one of the names
-in `PayloadKey` replaces the package's value for that field. [ADOPTING.md](docs/ADOPTING.md) says
-what happens to each.
+in `PayloadKey` replaces the package's value for that field. A parameter named like one of
+TelemetryDeck's own fields, such as `type`, is not sent. [ADOPTING.md](docs/ADOPTING.md) lists them all
+and says what happens to each.
 
 ## What it does with a signal
 
@@ -119,8 +127,9 @@ dropped, because the recent ones describe the version someone is actually runnin
 
 Delivery is best effort and can repeat. A process killed after the server took a batch, and before
 the batch's removal reached disk, leaves it queued, and the next process sends it again. A signal can
-also never arrive: the server can reject it for good, it can be the oldest past `queueLimit`, and the
-process can be killed before the signal reaches disk or the server.
+also never arrive: the server can reject it for good, it can be over the size the server takes, it can
+be the oldest past `queueLimit`, and the process can be killed before the signal reaches disk or the
+server.
 
 Recording is synchronous and never throws. Queue persistence and transmission are deferred off the
 caller.

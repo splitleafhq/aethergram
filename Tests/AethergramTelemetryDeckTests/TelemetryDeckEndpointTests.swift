@@ -3,53 +3,31 @@ import Foundation
 import AethergramTestSupport
 import Testing
 
-/// The URL the batch is posted to, spelled out.
+/// The URL the batch is posted to, spelled out: the vendor documents
+/// `POST https://nom.telemetrydeck.com/v3/{namespace}/`.
 ///
-/// The SDK builds the same string in `SignalManager.getServiceUrl(baseURL:namespace:)`:
-/// a trailing slash forced onto the base, then `v2/namespace/{ns}/` or `v2/`.
 /// A drift here does not fail loudly at runtime — it 404s, which the adapter
 /// treats as permanent and drops.
 @Suite("TelemetryDeck endpoint", .tags(.wireFormat))
 struct TelemetryDeckEndpointTests {
-    // MARK: Internal
-
-    /// One row of the base-shape matrix.
-    struct BaseShape: Sendable {
-        let base: String
-        let namespace: String?
-        let expected: String
-    }
-
-    @Test("No namespace posts to the bare v2 path")
-    func endpointWithoutNamespace() throws {
-        let configuration = TelemetryDeckFixture.configuration()
-        let request = try TelemetryDeckFixture.transport(configuration: configuration)
-            .makeRequest(for: TelemetryDeckFixture.batch())
-
-        #expect(request.url?.absoluteString == "https://nom.telemetrydeck.com/v2/")
-    }
-
-    /// An empty namespace is the same intent as none, matching the SDK's own
-    /// `if let namespace, !namespace.isEmpty` guard.
-    @Test("An empty namespace falls back to the bare v2 path")
-    func endpointWithEmptyNamespace() {
-        let configuration = TelemetryDeckFixture.configuration(namespace: "")
-
-        #expect(configuration.ingestURL.absoluteString == "https://nom.telemetrydeck.com/v2/")
-    }
-
-    /// The whole base-shape matrix, spelled out: root and path-prefixed bases,
-    /// each with no, one, and two trailing slashes, each bare and namespaced.
-    /// This is the regression guard for the separator itself, which doubled
-    /// into `v2//` under Foundation 6.2 and resolved to `v2/` under 6.3.
-    @Test("Every base shape resolves to one exact ingest URL", arguments: Self.matrix)
-    func endpointMatrix(shape: BaseShape) throws {
+    /// Root and path-prefixed bases, each with no, one, and two trailing
+    /// slashes. This is the regression guard for the separator itself, which
+    /// doubled under Foundation 6.2 and not under 6.3.
+    @Test("Every base shape resolves to one exact ingest URL", arguments: [
+        ("https://ingest.example.test", "https://ingest.example.test/v3/ns/"),
+        ("https://ingest.example.test/", "https://ingest.example.test/v3/ns/"),
+        ("https://ingest.example.test//", "https://ingest.example.test/v3/ns/"),
+        ("https://ingest.example.test/api", "https://ingest.example.test/api/v3/ns/"),
+        ("https://ingest.example.test/api/", "https://ingest.example.test/api/v3/ns/"),
+        ("https://ingest.example.test/api//", "https://ingest.example.test/api/v3/ns/")
+    ])
+    func endpointMatrix(base: String, expected: String) throws {
         let configuration = try TelemetryDeckFixture.configuration(
-            namespace: shape.namespace,
-            baseURL: TelemetryDeckFixture.url(shape.base)
+            namespace: "ns",
+            baseURL: TelemetryDeckFixture.url(base)
         )
 
-        #expect(configuration.ingestURL.absoluteString == shape.expected)
+        #expect(configuration.ingestURL.absoluteString == expected)
     }
 
     /// An already-encoded base segment is data, not structure: decoding and
@@ -57,89 +35,39 @@ struct TelemetryDeckEndpointTests {
     @Test("An encoded base path segment survives verbatim")
     func endpointPreservesEncodedBaseSegment() throws {
         let configuration = try TelemetryDeckFixture.configuration(
+            namespace: "ns",
             baseURL: TelemetryDeckFixture.url("https://ingest.example.test/tenant%2Fwest/")
         )
 
-        #expect(configuration.ingestURL.absoluteString == "https://ingest.example.test/tenant%2Fwest/v2/")
+        #expect(configuration.ingestURL.absoluteString == "https://ingest.example.test/tenant%2Fwest/v3/ns/")
     }
 
-    /// The namespace is one path component. A slash, space, or percent inside
-    /// it encodes rather than inventing structure the server would route on.
-    @Test("A namespace encodes as a single path component", arguments: [
-        ("a b", "https://ingest.example.test/v2/namespace/a%20b/"),
-        ("a/b", "https://ingest.example.test/v2/namespace/a%2Fb/"),
-        ("a%b", "https://ingest.example.test/v2/namespace/a%25b/")
+    /// v3 answers a namespace it does not take with a 422, and a 422 drops every
+    /// batch the host will ever send. `w` is the vendor's web endpoint.
+    @Test("A namespace v3 does not take traps at construction", arguments: [
+        "",
+        "com example",
+        "com/example",
+        "com.ex\u{E4}mple",
+        "w"
     ])
-    func endpointEncodesNamespace(namespace: String, expected: String) throws {
-        let configuration = try TelemetryDeckFixture.configuration(
-            namespace: namespace,
-            baseURL: TelemetryDeckFixture.url("https://ingest.example.test")
-        )
-
-        #expect(configuration.ingestURL.absoluteString == expected)
+    func namespaceV3DoesNotTakeTraps(namespace: String) async throws {
+        let result = await #expect(processExitsWith: .failure, observing: [\.standardErrorContent]) {
+            [namespace = namespace as String] in
+            _ = TelemetryDeckFixture.configuration(namespace: namespace)
+        }
+        let standardError = try #require(result).standardErrorContent
+        #expect(String(decoding: standardError, as: UTF8.self).contains("TelemetryDeckConfiguration.namespace"))
     }
 
-    @Test("The request is a JSON POST to the configured endpoint", arguments: [nil, "example-app"] as [String?])
-    func requestMethodAndContentType(namespace: String?) throws {
-        let configuration = TelemetryDeckFixture.configuration(namespace: namespace)
-        let request = try TelemetryDeckFixture.transport(configuration: configuration)
-            .makeRequest(for: TelemetryDeckFixture.batch())
+    /// The default host, and a namespace with every kind of character v3 takes.
+    @Test("The request is a JSON POST to the vendor's v3 address")
+    func requestAddressMethodAndContentType() throws {
+        let configuration = TelemetryDeckFixture.configuration(namespace: "Com.example_app-2")
+        let request = try TelemetryDeckFixture.request(configuration: configuration)
 
-        #expect(request.url == configuration.ingestURL)
+        #expect(request.url?.absoluteString == "https://nom.telemetrydeck.com/v3/Com.example_app-2/")
         #expect(request.httpMethod == "POST")
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
     }
-
-    // MARK: Private
-
-    private static let matrix: [BaseShape] = [
-        BaseShape(base: "https://ingest.example.test", namespace: nil, expected: "https://ingest.example.test/v2/"),
-        BaseShape(base: "https://ingest.example.test/", namespace: nil, expected: "https://ingest.example.test/v2/"),
-        BaseShape(
-            base: "https://ingest.example.test",
-            namespace: "ns",
-            expected: "https://ingest.example.test/v2/namespace/ns/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/",
-            namespace: "ns",
-            expected: "https://ingest.example.test/v2/namespace/ns/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/api",
-            namespace: nil,
-            expected: "https://ingest.example.test/api/v2/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/api/",
-            namespace: nil,
-            expected: "https://ingest.example.test/api/v2/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/api",
-            namespace: "ns",
-            expected: "https://ingest.example.test/api/v2/namespace/ns/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/api/",
-            namespace: "ns",
-            expected: "https://ingest.example.test/api/v2/namespace/ns/"
-        ),
-        BaseShape(base: "https://ingest.example.test//", namespace: nil, expected: "https://ingest.example.test/v2/"),
-        BaseShape(
-            base: "https://ingest.example.test//",
-            namespace: "ns",
-            expected: "https://ingest.example.test/v2/namespace/ns/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/api//",
-            namespace: nil,
-            expected: "https://ingest.example.test/api/v2/"
-        ),
-        BaseShape(
-            base: "https://ingest.example.test/api//",
-            namespace: "ns",
-            expected: "https://ingest.example.test/api/v2/namespace/ns/"
-        )
-    ]
 }

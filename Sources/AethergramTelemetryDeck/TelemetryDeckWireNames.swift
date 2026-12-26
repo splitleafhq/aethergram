@@ -10,20 +10,29 @@ import Foundation
 /// `TelemetryDeck.Retention.totalSessionsCount` does not learn that the
 /// counter is now ours.
 ///
-/// Anything absent from a table passes through unchanged, which is correct for
-/// consumer-owned names: those are domain vocabulary and no adapter should be
-/// renaming them.
+/// Anything absent from a table is the consumer's own, and keeps its name but
+/// for the characters v3 refuses.
 enum TelemetryDeckWireNames {
     // MARK: Internal
 
     static func signalName(for name: String) -> String {
-        presetSignalNames[name] ?? name
+        presetSignalNames[name] ?? cleaned(name)
     }
 
-    /// Two passes, so a caller key already spelled as a wire name beats the
-    /// package key mapped onto it. One pass would pick the winner by
-    /// dictionary order, which differs per process; the core's rule is that
-    /// consumer parameters win, and every unmapped key is the consumer's.
+    /// Whether v3 takes every character of a type, a key, or a namespace. The
+    /// vendor's page says letters and digits; its SDK, at 3.0.2, reads that as
+    /// ASCII ones.
+    static func isAllowed(_ name: String) -> Bool {
+        name.unicodeScalars.allSatisfy(isAllowed)
+    }
+
+    /// Three passes, because one would let dictionary order, which differs per
+    /// process, pick the winner where two keys end up as one name. A caller key
+    /// already spelled as a wire name beats the package key mapped onto it: the
+    /// core's rule is that consumer parameters win, and every unmapped key is
+    /// the consumer's. The rest is the vendor's SDK's own answer at 3.0.2: a
+    /// key v3 takes as it is beats one that had to be cleaned, the first of two
+    /// cleaned ones in sorted order stays, and an empty key is left out.
     static func payload(from parameters: [String: String]) -> [String: String] {
         var mapped: [String: String] = [:]
         mapped.reserveCapacity(parameters.count)
@@ -40,13 +49,33 @@ enum TelemetryDeckWireNames {
                 mapped[legacyIsTestFlightWireName] = isBeta ? "true" : "false"
             }
         }
-        for (key, value) in parameters where parameterKeys[key] == nil {
+        for (key, value) in parameters where parameterKeys[key] == nil && isAllowed(key) {
             mapped[key] = value
         }
+        for (key, value) in parameters.sorted(by: { $0.key < $1.key }) where !isAllowed(key) {
+            let name = cleaned(key)
+            if mapped[name] == nil { mapped[name] = value }
+        }
+        mapped[""] = nil
         return mapped
     }
 
     // MARK: Private
+
+    private static func isAllowed(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar {
+        case "A" ... "Z", "a" ... "z", "0" ... "9", ".", "_", "-":
+            true
+        default:
+            false
+        }
+    }
+
+    /// v3 refuses the whole batch over a character it does not take, where v2
+    /// replaced the ones in a key with `_` on the server.
+    private static func cleaned(_ name: String) -> String {
+        String(String.UnicodeScalarView(name.unicodeScalars.map { isAllowed($0) ? $0 : "_" }))
+    }
 
     /// The vendor's pre-`channel` flag, kept alongside `runContext.channel`
     /// for dashboards built before the collapse. Remove once those move to

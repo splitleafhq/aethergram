@@ -16,7 +16,7 @@ why the adapter carries a canonical-to-vendor wire-name table rather than renami
 ## Phase 1: add the package, emit nothing
 
 ```swift
-.package(url: "https://github.com/splitleafhq/aethergram", from: "3.0.1")
+.package(url: "https://github.com/splitleafhq/aethergram", from: "4.0.0")
 ```
 
 Depend on a release tag, never on `main`. `from:` takes every release below the next major; pin
@@ -142,19 +142,27 @@ let transport = TelemetryDeckTransport(
     configuration: TelemetryDeckConfiguration(
         appID: "<your dashboard app id>",
         salt: "",                       // changing this re-buckets every existing user
+        namespace: "<your dashboard namespace>",
         isTestMode: TelemetryDeckConfiguration.testPartition(for: .current())
     ),
     logSubsystem: "com.example.app"
 )
 ```
 
+`namespace` is your organization's, not the app's, and it is part of the address every batch goes to.
+TelemetryDeck's dashboard shows it, and an organization without one sets it at
+`https://dashboard.telemetrydeck.com/namespace`. `TelemetryDeckConfiguration` traps at construction on
+one the server does not take: an empty one, `w`, or one with anything but ASCII letters, digits, `.`,
+`_`, and `-`. It cannot tell a mistyped namespace from yours, so look for the first signals in the
+dashboard.
+
 `TelemetryDeckTransport` takes an optional `session:`. The default is an ephemeral session with no
 cookie, credential, or cache store, so nothing the host's `URLSession.shared` holds reaches the
 ingest; a session you pass brings whatever it carries. Pass only a default or ephemeral
 configuration: a background `URLSession` fails a precondition at the first send over it.
 
-`TelemetryDeckConfiguration` traps at construction on a `baseURL` whose scheme is not `https`. A
-development server reached over `http` has to move to `https`.
+`TelemetryDeckConfiguration` also traps on a `baseURL` whose scheme is not `https`. A development server
+reached over `http` has to move to `https`.
 
 A redirect is followed only where the batch goes with it, as for a 307 or 308. `URLSession` turns a
 301, 302, or 303 into a request without the batch, so the transport refuses it and the batch stays
@@ -320,8 +328,17 @@ These names are taken, so give a signal or parameter of your own another one:
 |---|---|
 | A signal that is `purchase.completed`, `error.occurred`, or `acquisition.newInstallDetected` once the prefix is applied | It goes out as the vendor's own event of that kind, without the fields `recordPurchaseCompleted` or `recordError` would have added |
 | A parameter under one of the names in `PayloadKey`, such as `purchase.type`, `error.id`, or `device.platform` | It goes out under the vendor's name for that field, in place of the package's value if there is one. An hour under `calendar.hourOfDay` is raised by one, as the vendor counts hours |
+| A parameter named `appID`, `clientUser`, `receivedAt`, `type`, `sessionID`, `isTestMode`, or `floatValue` | It is not sent. These are the vendor's own fields, and parameters sit beside them |
+| A signal or parameter whose name has anything but ASCII letters, digits, `.`, `_`, and `-` | Each other character goes out as `_`, an emoji as one or more, so `Cart opened` arrives as `Cart_opened`. The vendor refuses a whole batch over one such name |
+| Two parameters that end up with the same name that way | One is sent: the one whose name needed no change, or else the first in sorted order |
 
-Using one is right only where you mean that event or that field.
+Using one of the first two is right only where you mean that event or that field.
+
+The vendor also keeps `count`, `__time`, and every name that begins with `TelemetryDeck.` for itself.
+The adapter sends those as you wrote them, so leave them alone.
+
+The vendor takes no event over 1,000,000 bytes. A signal that makes a larger one is never sent, and the
+rest of its batch is.
 
 Use `recordPurchaseCompleted` and `recordError` where they fit rather than hand-rolling equivalents
 — an adapter maps them onto the vendor's own events, and a hand-rolled purchase signal will not
@@ -432,26 +449,35 @@ What the swap does to the data, so the dashboard's owner hears it before the cha
   there, such as `arm64` (`Sources/TelemetryDeck/Signals/Signal+Helpers.swift`); this package sends
   the model, such as `Mac16,10`, so a chart grouped on it splits at the swap. A macOS app, and an iPad
   app on a Mac, report the same model as before.
-- **The user hash carries over only if the input does.** The adapter sends the hex SHA-256 of
+- **A late signal keeps its day.** The package sends to the vendor's v3 interface, which stores the date
+  as sent. The Swift SDK sends to v2 at its 2.14.1 tag, and v2 moves a date older than 24 hours to
+  exactly 24 hours ago and one in the future to now. So signals from an offline weekend move to the days
+  they were recorded on, and a device whose clock is wrong is counted on the day its clock says.
+- **The hash the device sends carries over only if the input does.** The adapter sends the hex SHA-256 of
   `clientUserProvider`'s string with `salt` appended. The vendor's Swift SDK, at its 2.14.1 tag,
   hashes the same way (`Sources/TelemetryDeck/Helpers/CryptoHashing.swift`), over the signal's
   `customUserID` if the app passed one, then the configuration's `defaultUser` if the app set one,
   and otherwise, on iOS, `UIDevice.current.identifierForVendor?.uuidString`
   (`Sources/TelemetryDeck/Signals/SignalManager.swift`). For an install to keep its hash, return
   that same string, unhashed, and keep `salt` at the SDK's value — empty unless the app set one.
+- **Whether the dashboard then sees the same user is not documented.** The server salts and hashes that
+  hash again before it stores it, and the vendor's v2 and v3 pages do not say whether both use the same
+  salt. If they do not, every user who moves from v2 counts as new once. Ask the vendor, or compare
+  one install on both, before you promise an unbroken count.
 
 Then confirm, on a real run:
 
 1. With consent withheld, the queue file does not exist and no request is made.
-2. After granting, signals reach the dashboard under their existing names.
+2. After granting, signals reach the dashboard under their existing names, but for the characters
+   Phase 4 says go out as `_`.
 3. After declining, the queue file is gone and the retention record is cleared.
 4. A build that is not an App Store install lands in the test partition.
 
 ## What stays yours
 
 - Signal names, parameter keys, and the values inside them, apart from the names Phase 4 lists as
-  taken. Nothing here inspects payload content, so a parameter carrying a user's name publishes a
-  user's name.
+  taken. Nothing here looks at what a name or a value says, so a parameter carrying a user's name
+  publishes a user's name.
 - The consent UI and where the answer is stored. The package reads a verdict; it does not ask.
 - The analytics identifier and its disclosure.
 - The app's own privacy manifest and the App Store privacy answers. The adapter's bundle,
