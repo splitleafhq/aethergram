@@ -463,8 +463,8 @@ What the swap does to the data, so the dashboard's owner hears it before the cha
 - **The server stored the same user in our one test, but the vendor doesn't promise it.** The server salts
   and hashes that hash again before it stores it, and the vendor's v2 and v3 pages do not say whether both
   use the same salt. On 2026-12-25, one test-mode signal from 2.1.1 to v2 and one from 4.0.0 to v3, for
-  one made-up user of one app, were stored under one user hash. If the salts ever differ, every user who
-  moves from v2 counts as new once. Compare one install on both before you promise an unbroken count.
+  one made-up user of one app, were stored under one user hash. If the salts ever differ, users who move
+  from v2 can count as new. Compare one install on both before you promise an unbroken count.
 
 Then confirm, on a real run:
 
